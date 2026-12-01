@@ -1242,13 +1242,13 @@ def _kernel_package_dir() -> Path:
 
 def _kernel_extensions_ready() -> bool:
     try:
-        package_dir = _kernel_package_dir()
-        flash_mla = package_dir / "flash_mla.py"
-        flash_mla_source = flash_mla.read_text()
         if INTEGRATION["version"] == "v0.5.22":
-            return any(package_dir.glob("flashmla_ops*.so")) and all(
-                name in flash_mla_source for name in ("remnant_store_c4", "remnant_store_fp4", "remnant_attention")
-            )
+            from sgl_kernel.flash_mla import verify_remnant_kernels
+
+            verify_remnant_kernels()
+            return True
+        package_dir = _kernel_package_dir()
+        flash_mla_source = (package_dir / "flash_mla.py").read_text()
         return (
             any(package_dir.glob("flashmla_ops*.so"))
             and any(package_dir.glob("remnant_ops*.so"))

@@ -19,7 +19,7 @@ preflight_image() {
   package=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"] + "/sgl_kernel")')
   local -a extensions=(flashmla_ops)
   if [ "${REMNANT_INTEGRATION:-v0.5.18}" = v0.5.22 ]; then
-    require_marker "$package/flash_mla.py" remnant_store_c4
+    python3 -c 'from sgl_kernel.flash_mla import verify_remnant_kernels; verify_remnant_kernels()'
   else
     extensions+=(remnant_ops)
     require_marker "$package/flash_mla.py" remnant_sparse_decode_fwd

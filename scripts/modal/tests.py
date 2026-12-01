@@ -1100,6 +1100,19 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(receipt["binaries"]), 2 if newer else 3)
         self.assertEqual(receipt["integration"], kernels.INTEGRATION["version"])
 
+    def test_serving_checks_loaded_remnant_dispatch(self):
+        from scripts.modal import serve
+
+        verify = MagicMock()
+        bindings = SimpleNamespace(verify_remnant_kernels=verify)
+        modules = {"sgl_kernel": SimpleNamespace(flash_mla=bindings), "sgl_kernel.flash_mla": bindings}
+        with patch.dict(serve.INTEGRATION, version="v0.5.22"), patch.dict(sys.modules, modules):
+            self.assertTrue(serve._kernel_extensions_ready())
+            verify.assert_called_once_with()
+            verify.side_effect = RuntimeError("sgl_kernel::remnant_attention is missing its CUDA kernel")
+            with self.assertRaisesRegex(RuntimeError, "remnant_attention"):
+                serve._kernel_extensions_ready()
+
     def test_cpu_and_sanitizer_selection_use_names_not_list_positions(self):
         if kernels.INTEGRATION["version"] == "v0.5.22":
             flash_tests = kernels.FLASHMLA_ROOT / "tests"
