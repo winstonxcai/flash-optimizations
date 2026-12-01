@@ -2,10 +2,8 @@
 
 # Local serving and replay commands
 
-Run from the repository root on the GPU node. Serving modes are `native` and
-`direct` (Packed). Both use the same Docker image. The v0.5.22 runtime receives
-`--kv-cache-format native|direct`; Adapter/reconstruction remain internal test
-and benchmark paths.
+Run from the repository root. v0.5.22 uses `baseline` and `remnant`. The
+v0.5.18 examples use their original `native` and `direct` arguments.
 
 The default pair is v0.5.18. Export `REMNANT_INTEGRATION=v0.5.22` before the
 same commands to select `third_party/{sglang,flashmla}-v0.5.22/`,
@@ -989,7 +987,7 @@ git push origin remnant
 Keep raw prompts and large profiles outside ordinary Git. Transfer traces
 separately using the established artifact storage or Git LFS workflow.
 
-## Internal survivor-count profiles
+## v0.5.18 internal survivor-count profiles
 
 Packed defaults to 256 survivors and 328 logical bytes per V4 C4 row. Internal
 Triton store/reconstruction tests also support 64, 128, 192, 320, 384 and 448
@@ -1028,20 +1026,24 @@ layer graph replay and every supported store/reconstruction count. It is a
 validation gate; the unchanged timing matrix remains a 256-survivor comparison.
 
 
-For the merged v0.5.22 runtime use `serve.sh native` or `serve.sh direct`, which
-emit `--kv-cache-format native|direct`. Removed model-specific serving flags are
-unknown options. Shared launchers translate those same two modes to the unchanged
-v0.5.18 pin's original flags. Adapter/reconstruction selections are internal
-benchmark/test inputs. GLM uses `MODEL_FAMILY=glm53`, TileLang FP8 KV and a
-matching TP/EP/visible GPU assignment; `MAX_TOTAL_TOKENS` and
-`GLM_REASONING_PARSER` are transported unchanged through Docker.
+## v0.5.22 shared cache settings
 
+Select `REMNANT_INTEGRATION=v0.5.22` and `MODEL_FAMILY=dsv4`, `dsv41`, or
+`glm53`. Use `bash scripts/local/serve.sh baseline` for upstream cache settings
+or `bash scripts/local/serve.sh remnant` for packed storage. The launcher
+supplies `--language-model-only` for GLM.
+
+`KV_CACHE_KEEP_COUNT=192` passes `--kv-cache-keep-count 192`. Set
+`KV_CACHE_LAYER_KEEP_COUNTS='{"2":128,"6":448}'` for a checkpoint where layers
+2 and 6 own compressed cache. These options require Remnant and accept 64..448
+in steps of 64. Omission keeps 256 of 512 coordinates. V4.1 reader layers
+inherit their owner's count. HiCache requires baseline.
 
 ## V4.1 LongSWEbench on Modal
 
 Select `REMNANT_INTEGRATION=v0.5.22 REMNANT_MODEL_FAMILY=dsv41` for the
 V4.1 checkpoint. After staging the replay corpus on the `lswb-replay` volume,
 use `scripts/modal/serve.py::prepare_lswb` to prepare it and
-`scripts/modal/serve.py::benchmark_lswb --mode native` or `--mode direct` to
+`scripts/modal/serve.py::benchmark_lswb --mode baseline` or `--mode remnant` to
 run an arm. The replay uses TP4/EP4 and checks the server's resolved
 `kv_cache_format`. Historical replay records retain their original labels.

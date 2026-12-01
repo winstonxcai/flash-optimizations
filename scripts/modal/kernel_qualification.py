@@ -198,6 +198,7 @@ def qualify_glm_timing(
                             str(v["packed"]): v["cubin_sha256"]
                             for v in manifest["glm_compile"]["tilelang"]
                             if v["heads"] == heads and v["inner"] == inner and v.get("block_i", 32) == 32
+                            and v.get("keep_count", 256) in (None, 256)
                         }
                         if json.loads(props.get("partial_cubins", "{}")) != cubins:
                             raise RuntimeError(
@@ -299,7 +300,10 @@ def required_glm_sanitizer_cases(*, historical: bool) -> set[str]:
         "test_pool_lifecycle",
     }
     if not historical:
+        required -= {"test_changing_input_graph[adapter]", "test_changing_input_graph[direct]"}
+        required |= {f"test_variable_count_attention[{n}]" for n in range(64, 449, 64)}
         required |= {
+            "test_store_above_2gib", "test_changing_input_graph",
             "test_benchmark_sanitizer_bank_graph[8-2-2-33]",
             "test_benchmark_sanitizer_bank_graph[16-4-2-66]",
         }

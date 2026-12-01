@@ -20,7 +20,7 @@ TOOLS = frozenset({"memcheck", "racecheck", "synccheck"})
 def check_fp4_scope_audit(log: str, identity: str) -> None:
     """Positive Packed decode synchronization trace, separate from zero errors."""
     check_sanitizer_report(log, "racecheck")
-    if "flash_fwd_splitkv_mla_fp8_sparse_kernel" not in log or not re.search(
+    if "attention_kernel" not in log or not re.search(
         r"(?i)(block|cta|barrier)", log
     ):
         raise RuntimeError(f"Missing positive FP4 synchronization trace: {identity}")
@@ -88,7 +88,7 @@ def qualification_run_ids(value: str) -> tuple[str, ...]:
     return ids
 
 
-def _check_partial_sanitizer(base: Path, tool: str) -> None:
+def _check_partial_sanitizer(base: Path, tool: str, *, max_cases: int = FP4_CASE_COUNT) -> None:
     """Audit an interrupted tool without counting any of its cases as coverage.
 
     Hard kills may leave no XML or truncated output. Those receipts cannot prove
@@ -112,7 +112,7 @@ def _check_partial_sanitizer(base: Path, tool: str) -> None:
     ids = {(case.get("classname", ""), case.get("name", "")) for case in cases}
     if (
         not suites
-        or not 0 < len(cases) <= FP4_CASE_COUNT
+        or not 0 < len(cases) <= max_cases
         or counts["tests"] != len(cases)
         or any(counts[key] != 0 for key in ("errors", "failures", "skipped"))
         or len(ids) != len(cases)
@@ -154,6 +154,11 @@ def read_receipt(
     if set(states) != TOOLS:
         raise RuntimeError(f"Incomplete sanitizer states: {run_id}")
     case_count = 2 if manifest["validation_suite"] == "v41-decode" else FP4_CASE_COUNT
+    collected_names = manifest.get("coverage", {}).get("sanitizer_case_names")
+    if collected_names is not None:
+        if not collected_names or len(collected_names) != len(set(collected_names)):
+            raise RuntimeError("Invalid sanitizer collection in build manifest")
+        case_count = len(collected_names)
     passed = set()
     expected_ids = None
     for tool, state in states.items():
@@ -167,7 +172,7 @@ def read_receipt(
             if status == "not_selected" and has_artifacts:
                 raise RuntimeError(f"Unexpected unselected sanitizer artifacts: {run_id}/{tool}")
             if status == "interrupted" or has_artifacts:
-                _check_partial_sanitizer(base, tool)
+                _check_partial_sanitizer(base, tool, max_cases=case_count)
             continue
         if status != "passed":
             raise RuntimeError(
@@ -185,6 +190,8 @@ def read_receipt(
             or any(not a or not b for a, b in ids)
         ):
             raise RuntimeError(f"Incomplete qualification XML: {run_id}/{tool}")
+        if collected_names is not None and {name for _, name in ids} != set(collected_names):
+            raise RuntimeError(f"Sanitizer cases differ from CPU collection: {run_id}/{tool}")
         if expected_ids is not None and ids != expected_ids:
             raise RuntimeError(f"Sanitizer case identities differ: {run_id}/{tool}")
         expected_ids = ids

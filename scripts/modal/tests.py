@@ -280,20 +280,21 @@ class ContractTests(unittest.TestCase):
         newer = kernels.INTEGRATION["version"] == "v0.5.22"
         batches = (8, 16, 24, 28, 32) if newer else (8, 16)
         lengths = (512,) if newer else (512, 317)
+        modes = ("baseline", "remnant") if newer else ("native", "triton", "kernel")
         expected = {
             (f"h{head}_b{batch}_k{length}", mode)
             for head in (64, 128)
             for batch in batches
             for length in lengths
-            for mode in ("native", "triton", "kernel")
+            for mode in modes
         }
-        self.assertEqual(len(matrix), len(expected) + 6)
+        self.assertEqual(len(matrix), len(expected) + 2 * len(modes))
         self.assertEqual(len(set(matrix)), len(matrix))
         self.assertEqual(
             {(name, mode) for suite, name, mode in matrix if suite == "decode"},
             expected,
         )
-        self.assertEqual({mode for _, _, mode in matrix}, {"native", "triton", "kernel"})
+        self.assertEqual({mode for _, _, mode in matrix}, set(modes))
 
     def test_representative_profile_matrix(self):
         newer = kernels.INTEGRATION["version"] == "v0.5.22"
@@ -302,13 +303,14 @@ class ContractTests(unittest.TestCase):
             if newer else
             "h64_b16_k512,h64_b16_k317,decode-r24-all_valid,prefill-r8192-all_valid"
         )
+        modes = {"baseline", "remnant"} if newer else {"native", "triton", "kernel"}
         matrix = kernels._benchmark_cases().selected_profile_matrix(cases)
-        self.assertEqual(len(matrix), 3 * len(cases.split(",")))
+        self.assertEqual(len(matrix), len(modes) * len(cases.split(",")))
         self.assertEqual({name for _, name, _ in matrix}, set(cases.split(",")))
         for name in cases.split(","):
             self.assertEqual(
                 {mode for _, case, mode in matrix if case == name},
-                {"native", "triton", "kernel"},
+                modes,
             )
         invalid_cases = ["unknown", "h64_b16_k512,h64_b16_k512"]
         if newer:
@@ -409,7 +411,7 @@ class ContractTests(unittest.TestCase):
             lambda p: p["cases"].pop(),
             lambda p: p["cases"].append(p["cases"][0]),
             lambda p: p["cases"][0].update(valid=False),
-            lambda p: p["cases"][0]["paths"].pop("kernel"),
+            lambda p: p["cases"][0]["paths"].pop(contract.MODES[-1]),
         ):
             bad = copy.deepcopy(payload)
             alter(bad)
@@ -931,7 +933,11 @@ class LauncherTests(unittest.TestCase):
             "test/registered/attention/unittests/conftest.py",
             "python/sglang/kernels/aot/CMakeLists.txt",
         ):
-            self.assertFalse(kernels._sglang_ignored(Path(name)), name)
+            path = Path(name.split("::")[0])
+            if path.is_relative_to(kernels.FLASHMLA_ROOT):
+                self.assertFalse(kernels._flashmla_ignored(path.relative_to(kernels.FLASHMLA_ROOT)), name)
+            else:
+                self.assertFalse(kernels._sglang_ignored(path), name)
         for name in (
             "examples/demo.py",
             "python/sglang/__pycache__/test.pyc",
@@ -939,7 +945,7 @@ class LauncherTests(unittest.TestCase):
         ):
             self.assertTrue(kernels._sglang_ignored(Path(name)), name)
         self.assertFalse(kernels._flashmla_ignored(Path("csrc/detail.cuh")))
-        self.assertTrue(kernels._flashmla_ignored(Path("tests/test_decode.py")))
+        self.assertEqual(kernels._flashmla_ignored(Path("tests/test_decode.py")), kernels.INTEGRATION["version"] == "v0.5.18")
 
     def test_image_build_compiles_on_cpu_then_preflights(self):
         newer = kernels.INTEGRATION["version"] == "v0.5.22"
@@ -1070,7 +1076,7 @@ class LauncherTests(unittest.TestCase):
         if newer:
             self.assertFalse(any(c[0] == "cmake" for c in calls))
             self.assertFalse(any(c[0] == "ncu" for c in calls))
-            self.assertEqual(sum(c[0] == "cuobjdump" for c in calls), 3)
+            self.assertEqual(sum(c[0] == "cuobjdump" for c in calls), 2)
         else:
             configure = next(c for c in calls if c[:2] == ["cmake", "-S"])
             self.assertIn("-DSGL_KERNEL_ENABLE_FLASHMLA_SM100=OFF", configure)
@@ -1085,19 +1091,26 @@ class LauncherTests(unittest.TestCase):
         )
         receipt = json.loads(manifest.read_text())
         self.assertEqual(receipt["arch"], "sm_90a")
-        self.assertEqual(len(receipt["binaries"]), 3)
+        self.assertEqual(len(receipt["binaries"]), 2 if newer else 3)
         self.assertEqual(receipt["integration"], kernels.INTEGRATION["version"])
 
     def test_cpu_and_sanitizer_selection_use_names_not_list_positions(self):
-        extra_cpu = ()
         if kernels.INTEGRATION["version"] == "v0.5.22":
-            extra_cpu = (
-                kernels.TEST_MODULES["pool"] + "::TestRemnantPool",
-                "benchmark/remnant/test_microbench.py::test_packed_hicache_routes_all_planes_without_cuda",
-                "benchmark/remnant/test_microbench.py::test_prefill_fixture_matches_combine_keyword_contract",
+            self.assertEqual(kernels.CPU_TESTS, (
+                "test/registered/unit/test_dsv4_c4_cache_format.py",
+                "test/registered/unit/test_glm5_mla_cache_format.py",
                 "test/registered/unit/utils/test_nvtx_utils.py",
                 "test/registered/unit/observability/test_req_time_stats.py",
-            )
+            ))
+            self.assertIn(kernels.TEST_MODULES["fused_store"], kernels.SANITIZER_TESTS)
+            targets = [path.split("::", 1)[1] for path in kernels.SANITIZER_TESTS if "::test_shared_cache" in path]
+            self.assertEqual(set(targets), {"test_shared_cache_packed_store_and_attention",
+                                           "test_shared_cache_changing_input_replay_on_stream",
+                                           "test_shared_cache_v41_post_rope_against_dense_reference"})
+            tree = ast.parse((kernels.FLASHMLA_SOURCE / "tests/test_flash_mla_remnant_decoding.py").read_text())
+            self.assertTrue(set(targets) <= {getattr(node, "name", "") for node in tree.body})
+            return
+        extra_cpu = ()
         self.assertEqual(
             kernels.CPU_TESTS,
             tuple(
@@ -1117,20 +1130,6 @@ class LauncherTests(unittest.TestCase):
             kernels.TEST_MODULES["cuda_graph"]
             + "::TestRemnantCudaGraph::test_fused_read_replays_changed_planes_indices_lengths_and_frequencies",
         }
-        if kernels.INTEGRATION["version"] == "v0.5.22":
-            extra_sanitizer = {
-                "flashmla_direct": (
-                    "TestRemnantFlashMLADirect::test_direct_matches_fused_adapter[kernel-512-8-64-topmag]",
-                    "TestRemnantFlashMLADirect::test_direct_matches_fused_adapter[kernel-512-8-128-bitmap-edges]",
-                    "TestRemnantFlashMLADirect::test_direct_decode_cuda_graph_replay[8-64]",
-                ),
-                "fused_store": ("test_graph_replay_with_changed_inputs_and_plans",),
-                "hicache": ("TestRemnantHiCache::test_backup_restore_preserves_all_planes_across_layers_and_pages",),
-            }
-            expected.update(
-                kernels.TEST_MODULES[module] + "::" + node
-                for module, nodes in extra_sanitizer.items() for node in nodes
-            )
         self.assertEqual(set(kernels.SANITIZER_TESTS), expected)
         self.assertEqual(len(kernels.SANITIZER_TESTS), len(expected))
         # Check actual node identities without importing CUDA-dependent modules.
@@ -1254,7 +1253,7 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(result.is_dir())
             env = client.call_args.kwargs["env"]
             self.assertEqual(env["BENCH_EXECUTION"], "direct")
-            self.assertEqual(env["SERVING_MODE"], "native")
+            self.assertEqual(env["SERVING_MODE"], serve.SERVING_MODES[0])
             self.assertEqual(env["RESULTS_HOST"], str(result))
             self.assertEqual(client.call_args.args[0][-5:],
                              ["native", env["PORT"], "32768", "2048", "8"])
@@ -1610,7 +1609,7 @@ class LocalScriptTests(unittest.TestCase):
             for value in ("yes", "2", "-1", "1; exit 0"):
                 with self.subTest(value=value):
                     result = subprocess.run(
-                        ["bash", str(script), "native"], capture_output=True,
+                        ["bash", str(script), "native" if kernels.INTEGRATION["version"] == "v0.5.18" else "baseline"], capture_output=True,
                         text=True, timeout=10,
                         env={**environment, "DSV4_ASYNC_PREPARATION": value},
                     )
@@ -1619,7 +1618,7 @@ class LocalScriptTests(unittest.TestCase):
                     self.assertFalse(calls.exists())
             # Unsupported imported source must fail before kill_port's -i call.
             result = subprocess.run(
-                ["bash", str(script), "native"], capture_output=True, text=True,
+                ["bash", str(script), "native" if kernels.INTEGRATION["version"] == "v0.5.18" else "baseline"], capture_output=True, text=True,
                 timeout=10, env={**environment, "DSV4_ASYNC_PREPARATION": "1"},
             )
             self.assertEqual(result.returncode, 1)
@@ -1631,7 +1630,7 @@ class LocalScriptTests(unittest.TestCase):
             calls.unlink()
             # Default-off does not import or activate the candidate preflight.
             result = subprocess.run(
-                ["bash", str(script), "native"], capture_output=True, text=True,
+                ["bash", str(script), "native" if kernels.INTEGRATION["version"] == "v0.5.18" else "baseline"], capture_output=True, text=True,
                 timeout=10, env={**environment, "DSV4_ASYNC_PREPARATION": "0"},
             )
             invocation = json.loads(calls.read_text())
@@ -1997,6 +1996,7 @@ class SurvivorBudgetLauncherTests(unittest.TestCase):
 
     def test_timing_passes_budget_modes_and_validates_the_requested_contract(self):
         contract = kernels._benchmark_cases()
+        modes = ("baseline", "remnant") if kernels.INTEGRATION["version"] == "v0.5.22" else ("native", "triton")
         record = {}
         payload = {"fixture": "canonical timing output"}
         (self.root / "timing.json").write_text(json.dumps(payload))
@@ -2013,14 +2013,15 @@ class SurvivorBudgetLauncherTests(unittest.TestCase):
             )
         argv = command.call_args.args[0]
         self.assertEqual(argv[argv.index("--keep-count") + 1], "192")
-        self.assertEqual(argv[argv.index("--modes") + 1], "native,triton")
+        self.assertEqual(argv[argv.index("--modes") + 1], ",".join(modes))
         self.assertEqual(record["keep_count"], 192)
-        self.assertEqual(record["modes"], ("native", "triton"))
+        self.assertEqual(record["modes"], modes)
         validity.assert_called_once()
-        check.assert_called_once_with(payload, keep_count=192, modes="native,triton")
+        check.assert_called_once_with(payload, keep_count=192, modes=",".join(modes))
 
     def test_profiles_cover_only_supported_requested_modes_and_match_inputs(self):
         contract = kernels._benchmark_cases()
+        modes = ("baseline", "remnant") if kernels.INTEGRATION["version"] == "v0.5.22" else ("native", "triton")
         record = {}
         calls = []
 
@@ -2067,18 +2068,19 @@ class SurvivorBudgetLauncherTests(unittest.TestCase):
         self.assertEqual(result, str(self.root))
         captures = [argv for argv in calls if "--export" in argv]
         self.assertEqual(len(captures), 2)
-        self.assertEqual({r["mode"] for r in record["runs"]}, {"native", "triton"})
+        self.assertEqual({r["mode"] for r in record["runs"]}, set(modes))
         self.assertEqual(metrics.call_count, 2)
         for argv in captures:
             self.assertEqual(argv[argv.index("--keep-count") + 1], "192")
-            self.assertEqual(argv[argv.index("--modes") + 1], "native,triton")
+            self.assertEqual(argv[argv.index("--modes") + 1], ",".join(modes))
         self.assertTrue((self.root / "result.json").is_file())
 
     def test_profile_rejects_another_survivor_budget_or_implementation(self):
         contract = kernels._benchmark_cases()
-        base = self.root / "decode-h64_b8_k512-native"
+        baseline, packed = contract.benchmark_modes(192)
+        base = self.root / f"decode-h64_b8_k512-{baseline}"
         base.with_suffix(".ncu-rep").write_bytes(b"nonempty profile")
-        for count, mode in ((256, "native"), (192, "triton")):
+        for count, mode in ((256, baseline), (192, packed)):
             base.with_suffix(".json").write_text(json.dumps({
                 "status": "passed", "config": {"keep_count": count},
                 "cases": [{"valid": True, "mode": mode}],
@@ -2186,6 +2188,10 @@ class PrefillReadLauncherTests(unittest.TestCase):
                 allocation.assert_not_called()
 
     def test_fused_prefill_timing_is_forwarded_and_validated_explicitly(self):
+        if kernels.INTEGRATION["version"] == "v0.5.22":
+            with self.assertRaisesRegex(ValueError, "reads packed pages"):
+                kernels._benchmark_worker.local("fixture", suite="prefill-read", prefill_reader="fused")
+            return
         contract = kernels._benchmark_cases()
         payload = {"candidate": "fused"}
         (self.root / "timing.json").write_text(json.dumps(payload))
@@ -2218,6 +2224,10 @@ class PrefillReadLauncherTests(unittest.TestCase):
                     context.assert_not_called()
 
     def test_fused_prefill_profile_rejects_a_split_capture(self):
+        if kernels.INTEGRATION["version"] == "v0.5.22":
+            with self.assertRaisesRegex(ValueError, "reads packed pages"):
+                kernels._benchmark_worker.local("fixture", suite="prefill-read", prefill_reader="fused")
+            return
         contract = kernels._benchmark_cases()
         case = contract.prefill_read_cases()[0].name
         base = self.root / "prefill-read-native"
@@ -2263,7 +2273,7 @@ class PrefillReadLauncherTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--prefill-reader") + 1], "fused")
 
     def test_prefill_profile_application_replay_and_three_variant_coverage(self):
-        for reader in ("split", "fused"):
+        for reader in (("direct",) if kernels.INTEGRATION["version"] == "v0.5.22" else ("split", "fused")):
             with self.subTest(prefill_reader=reader):
                 self._check_prefill_profile_coverage(reader)
 
@@ -2377,103 +2387,10 @@ class GlmLauncherTests(unittest.TestCase):
                 function("fixture", model_family="glm53")
             run.assert_not_called()
 
-    def test_glm_and_v41_local_launcher_resolves_tp_ep_and_gpu_count(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary)
-            command = path / "sglang"
-            command.write_text(
-                "#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n"
-            )
-            command.chmod(0o755)
-            base = {
-                **os.environ,
-                "PATH": str(path) + os.pathsep + os.environ["PATH"],
-                "MODEL_FAMILY": "glm53",
-                "REMNANT_INTEGRATION": "v0.5.22",
-                "DECODE_CFG": "{}",
-                "MAX_TOTAL_TOKENS": "16384",
-            }
-            for name in (
-                "TP",
-                "EP",
-                "GPUS",
-                "CUDA_VISIBLE_DEVICES",
-                "MODEL_NAME",
-                "SERVER_PID_FILE",
-                "STORE_IMPLEMENTATION",
-                "C4_KEEP_COUNT",
-                "C4_LAYER_KEEP_COUNTS",
-                "HICACHE_RATIO",
-            ):
-                base.pop(name, None)
-            script = str(kernels.REPO_ROOT / "scripts/local/run-server.sh")
-            for family in ("glm53", "dsv41"):
-                for tp in (4, 8):
-                    for mode in ("native", "direct"):
-                        with self.subTest(tp=tp, mode=mode):
-                            result = subprocess.run(
-                                [
-                                    "bash",
-                                    script,
-                                    mode,
-                                    "/config-only",
-                                    "127.0.0.1",
-                                    "30212",
-                                ],
-                                env={**base, "TP": str(tp), "MODEL_FAMILY": family},
-                                capture_output=True,
-                                text=True,
-                                check=True,
-                                timeout=10,
-                            )
-                            args = json.loads(result.stdout)
-                            for flag, expected in (
-                                ("--model-type", "llm"),
-                                ("--max-total-tokens", "16384"),
-                                ("--tp", str(tp)),
-                                ("--ep", str(tp)),
-                                ("--kv-cache-dtype", "fp8_e4m3"),
-                                ("--kv-cache-format", mode),
-                                (
-                                    "--moe-runner-backend",
-                                    "deep_gemm"
-                                    if family == "glm53"
-                                    else "flashinfer_mxfp4",
-                                ),
-                            ):
-                                self.assertEqual(args[args.index(flag) + 1], expected)
-                            if family == "glm53":
-                                self.assertEqual(
-                                    args[args.index("--dsa-prefill-backend") + 1],
-                                    "tilelang",
-                                )
-                                self.assertEqual(
-                                    args[args.index("--dsa-decode-backend") + 1],
-                                    "tilelang",
-                                )
-                            else:
-                                for flag, value in (
-                                    ("--dsv4-attn-backend", "flashmla"),
-                                    ("--reasoning-parser", "deepseek-v41"),
-                                    ("--tool-call-parser", "deepseekv41"),
-                                ):
-                                    self.assertEqual(args[args.index(flag) + 1], value)
-                            self.assertNotIn("--dsv4-c4-cache-format", args)
-                            self.assertIn("--language-model-only", args)
-            for changes, error in (
-                ({"TP": "4", "EP": "8"}, "positive divisor"),
-                ({"TP": "8", "GPUS": "0,1,2,3"}, "visible GPUs"),
-                ({"TP": "4", "GPUS": "0,1,2,"}, "visible GPUs"),
-            ):
-                result = subprocess.run(
-                    ["bash", script, "direct", "/config-only", "127.0.0.1", "30212"],
-                    env={**base, **changes},
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn(error, result.stderr)
+    def test_local_launcher_emits_shared_cache_format_for_all_models(self):
+        from scripts.local.test_cache_launcher import test_cache_launcher
+
+        test_cache_launcher()
 
     def test_glm_container_launch_transports_named_configuration(self):
         """Execute serve.sh's real launch block with an isolated Docker stand-in.
@@ -2517,7 +2434,7 @@ class GlmLauncherTests(unittest.TestCase):
             )
             end = serve.index("\nBASH", start) + len("\nBASH")
             prefix = (
-                '. "$1"\nTREE="$2"; SGLANG_PY="$2/python"; REPO_CT="$2"; MODE=direct\n'
+                'MODE=remnant\n. "$1"\nTREE="$2"; SGLANG_PY="$2/python"; REPO_CT="$2"\n'
             )
             prefix += (
                 'MODEL_CT="/model with spaces"; SERVE_LOG_CT="$3"; NSYS_OUTPUT_CT=\n'
@@ -2532,6 +2449,8 @@ class GlmLauncherTests(unittest.TestCase):
                 "REMNANT_INTEGRATION": "v0.5.22",
                     "TP": str(tp),
                     "EP": "2",
+                    "KV_CACHE_KEEP_COUNT": "192",
+                    "KV_CACHE_LAYER_KEEP_COUNTS": '{"0": 64, "3": 448}',
                     "CONTAINER": "fixture",
                     "GPUS": ",".join(map(str, range(tp))),
                     "DECODE_CFG": '{"decode": {"bs": [1, 8]}}',
@@ -2574,7 +2493,9 @@ class GlmLauncherTests(unittest.TestCase):
                     ("--tp", str(tp)),
                     ("--ep", "2"),
                     ("--model-path", "/model with spaces"),
-                    ("--kv-cache-format", "direct"),
+                    ("--kv-cache-format", "remnant"),
+                    ("--kv-cache-keep-count", "192"),
+                    ("--kv-cache-layer-keep-counts", env["KV_CACHE_LAYER_KEEP_COUNTS"]),
                     ("--cuda-graph-config", env["DECODE_CFG"]),
                     ("--max-total-tokens", "16384"),
                     ("--reasoning-parser", env["GLM_REASONING_PARSER"]),
@@ -2595,6 +2516,8 @@ class GLMCPURebuildTests(unittest.TestCase):
             owners = [
                 root / "python/sglang/benchmark/remnant/glm_artifacts.py",
                 root / "python/sglang/srt/remnant/glm.py",
+                root / "python/sglang/kernels/ops/attention/dsa/remnant.py",
+                root / "python/sglang/kernels/jit/include/sgl_kernel/glm_remnant_store.cuh",
             ]
             test = root / "test/registered/attention/unittests/test_glm5_remnant.py"
             for path in [*owners, test]:
@@ -2646,7 +2569,8 @@ class GLMCPURebuildTests(unittest.TestCase):
             self.assertIsNone(json.loads(output.read_text())["compile_owner_digest"])
             owner = root / "python/sglang/benchmark/remnant/glm_artifacts.py"
             runtime = root / "python/sglang/srt/remnant/glm.py"
-            for path in (owner, runtime):
+            for path in (owner, runtime, root / "python/sglang/kernels/ops/attention/dsa/remnant.py",
+                         root / "python/sglang/kernels/jit/include/sgl_kernel/glm_remnant_store.cuh"):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("current owner")
             with patch.object(sources, "Path", side_effect=mapped):
@@ -2922,7 +2846,12 @@ class GLMAttentionProtocolTests(unittest.TestCase):
             node = ET.SubElement(suite, 'testcase', name=name, classname='registered.attention.unittests.test_glm5_remnant')
             geometry = dict(zip(('heads','banks','queries','forced_inner'), dimensions), warmup_calls=1, measured_warmup_calls=10, actual_warmup_calls_per_mode=dimensions[1])
             ET.SubElement(ET.SubElement(node, 'properties'), 'property', name='probe_geometry', value=json.dumps(geometry))
-        suite.set('tests', '13')
+        for node in list(suite):
+            if node.get("name", "").startswith("test_changing_input_graph["):
+                suite.remove(node)
+        for name in ("test_changing_input_graph", "test_store_above_2gib", *(f"test_variable_count_attention[{n}]" for n in range(64, 449, 64))):
+            ET.SubElement(suite, 'testcase', name=name, classname='registered.attention.unittests.test_glm5_remnant')
+        suite.set('tests', str(len(suite)))
         qualification.check_glm_sanitizer_cases(tree, 'current', historical=False)
         suite[0].set('name', 'unrelated_test')
         with self.assertRaisesRegex(RuntimeError, 'missing'):
@@ -2946,8 +2875,9 @@ class GLMAttentionProtocolTests(unittest.TestCase):
             manifest = dict(glm_compile=dict(triton=[], tilelang=[], attention_scale=0.0625), sanitizer={'binary_sha256':'tool'})
             manifest_path = root / 'manifest.json'
             manifest_path.write_text(json.dumps(manifest))
-            original = qualification.required_glm_sanitizer_cases(historical=True)
-            focused = qualification.required_glm_sanitizer_cases(historical=False) - original
+            all_cases = qualification.required_glm_sanitizer_cases(historical=False)
+            focused = {name for name in all_cases if name.startswith('test_benchmark_sanitizer_bank_graph[')}
+            original = all_cases - focused
             def write_group(run, tool, names, interrupted=False):
                 folder = root / 'microbench' / run / 'validation'
                 folder.mkdir(parents=True)
@@ -3353,7 +3283,7 @@ class SharedModelContractsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check_fp4_scope_audit(summary, "empty")
         check_fp4_scope_audit(
-            summary + "flash_fwd_splitkv_mla_fp8_sparse_kernel CTA barrier", "covered"
+            summary + "attention_kernel CTA barrier", "covered"
         )
         function = inspect.unwrap(kernels.validate_kernels.get_raw_f())
         with (
@@ -3374,8 +3304,7 @@ class SharedModelContractsTests(unittest.TestCase):
         for tool, trace in (("memcheck", False), ("synccheck", False), ("racecheck", False), ("racecheck", True)):
             prefix = kernels._fp4_sanitizer_prefix(tool, trace=trace)
             pattern = prefix[prefix.index("--kernel-name")+1].removeprefix("regex=")
-            for name in ("_store", "_read", "flash_fwd_splitkv_mla_fp8_sparse_kernel",
-                         "sparse_attn_fwd_kernel", "flash_fwd_mla_combine_kernel"):
+            for name in ("store_fp4_kernel", "attention_kernel"):
                 self.assertIsNotNone(re.search(pattern, name))
             self.assertIsNone(re.search(pattern, "reference_softmax_kernel"))
         with self.assertRaises(RuntimeError):
@@ -3424,7 +3353,7 @@ class SharedModelContractsTests(unittest.TestCase):
         from scripts.modal import serve
 
         settings = dict(
-            kv_cache_format="direct",
+            kv_cache_format="remnant",
             tp_size=4,
             ep_size=4,
             kv_cache_dtype="fp8_e4m3",
@@ -3441,8 +3370,8 @@ class SharedModelContractsTests(unittest.TestCase):
         )
         for change, succeeds in (
             ({}, True),
-            ({"kv_cache_format": "native"}, False),
-            ({"dsv4_attn_backend": "auto"}, False),
+            ({"kv_cache_format": "baseline"}, False),
+            ({"reasoning_parser": "deepseek-v4"}, False),
             ({"disable_flashinfer_autotune": False}, False),
         ):
             with patch.object(
@@ -3453,14 +3382,14 @@ class SharedModelContractsTests(unittest.TestCase):
                 if succeeds:
                     self.assertEqual(
                         serve._smoke_settings(
-                            "30211", "direct", serve.time.monotonic() + 10, "dsv41"
+                            "30211", "remnant", serve.time.monotonic() + 10, "dsv41"
                         ),
                         settings,
                     )
                 else:
                     with self.assertRaises(RuntimeError):
                         serve._smoke_settings(
-                            "30211", "direct", serve.time.monotonic() + 10, "dsv41"
+                            "30211", "remnant", serve.time.monotonic() + 10, "dsv41"
                         )
 
     def test_single_mode_smoke_owns_only_requested_mode_and_result_directory(self):
@@ -3470,7 +3399,7 @@ class SharedModelContractsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             for family in ("glm53", "dsv41"):
-                for mode in ("native", "direct"):
+                for mode in ("baseline", "remnant"):
                     exited = []
 
                     @contextmanager
@@ -3530,7 +3459,7 @@ class SharedModelContractsTests(unittest.TestCase):
                             result["mode_results"][mode]["status"], "passed"
                         )
                         self.assertEqual(exited, [True])
-                for mode in ("native", "direct"):
+                for mode in ("baseline", "remnant"):
                     artifact = (
                         Path(tmp)
                         / (family + "-serving")
@@ -3541,6 +3470,18 @@ class SharedModelContractsTests(unittest.TestCase):
                     self.assertEqual(
                         set(json.loads(artifact.read_text())["mode_results"]), {mode}
                     )
+
+    def test_fp4_corrective_accepts_pooling_and_large_offsets(self):
+        function = inspect.unwrap(kernels.validate_kernels.get_raw_f())
+        selectors = ",".join(
+            kernels.TEST_ROOT + "test_remnant_fp4.py::" + name
+            for name in ("test_fp4_large_offsets", "test_fp4_c2_decode_store[448]")
+        )
+        with (patch.object(kernels, "MODEL_FAMILY", "dsv4"),
+              patch.object(kernels, "VALIDATION_SUITE", "v41-fp4"),
+              patch.object(kernels, "_run_context", side_effect=RuntimeError("before allocation"))):
+            with self.assertRaisesRegex(RuntimeError, "before allocation"):
+                function("fixture", stage="corrective", cases=selectors)
 
     def test_shared_report_parsing_and_new_raw_identity(self):
         import hashlib
@@ -3590,7 +3531,7 @@ class SharedModelContractsTests(unittest.TestCase):
                 {s["rank"] for s in stages if s["event"] == event}, set(range(4))
             )
         settings = dict(
-            kv_cache_format="direct",
+            kv_cache_format="remnant",
             tp_size=4,
             ep_size=4,
             kv_cache_dtype="fp8_e4m3",
@@ -3607,7 +3548,7 @@ class SharedModelContractsTests(unittest.TestCase):
         with patch.object(serve.urllib.request, "urlopen", return_value=response):
             self.assertEqual(
                 serve._glm_smoke_settings(
-                    "30211", "direct", serve.time.monotonic() + 10
+                    "30211", "remnant", serve.time.monotonic() + 10
                 ),
                 settings,
             )
@@ -3616,7 +3557,7 @@ class SharedModelContractsTests(unittest.TestCase):
             patch.object(serve.urllib.request, "urlopen", return_value=response),
             self.assertRaisesRegex(RuntimeError, "kv_cache_format"),
         ):
-            serve._glm_smoke_settings("30211", "native", serve.time.monotonic() + 10)
+            serve._glm_smoke_settings("30211", "baseline", serve.time.monotonic() + 10)
 
     def test_ambiguous_sanitizers_fail_before_run_context(self):
         function = inspect.unwrap(kernels.validate_kernels.get_raw_f())
@@ -3706,7 +3647,8 @@ class LswbSweepTests(unittest.TestCase):
         }
 
     def args(self, *extra):
-        return self.sweep.parse_args(["direct", "--concurrencies", "2,3", "--tag", "screen",
+        with patch.dict(os.environ, {"REMNANT_INTEGRATION": "v0.5.18"}):
+            return self.sweep.parse_args(["direct", "--concurrencies", "2,3", "--tag", "screen",
                                       "--expected-image-id", self.image, *extra])
 
     def manifest(self, args):
@@ -3974,7 +3916,7 @@ class LswbSweepTests(unittest.TestCase):
         env = {**self.env, "REMNANT_INTEGRATION": "v0.5.22", "SERVER_SEED": "20260919"}
         info = {key: value for key, value in self.info.items()
                 if key not in {"dsv4_c4_cache_format", "dsv4_c4_cache_implementation"}}
-        for mode in ("native", "direct"):
+        for mode in ("baseline", "remnant"):
             with self.subTest(mode=mode):
                 resolved = self.sweep.check_server({**info, "kv_cache_format": mode}, env, mode, 3)
                 self.assertEqual(resolved["kv_cache_format"], mode)
@@ -4088,7 +4030,7 @@ class LswbSweepTests(unittest.TestCase):
             **self._fake_sglang(), "MODEL_FAMILY": "dsv41",
             "REMNANT_INTEGRATION": "v0.5.22", "TP": "4", "EP": "4",
         }
-        for mode in ("native", "direct"):
+        for mode in ("baseline", "remnant"):
             result = subprocess.run(
                 ["bash", str(script), mode, "/model", "127.0.0.1", "1"],
                 env=environment, capture_output=True, text=True, timeout=10,
@@ -4097,7 +4039,6 @@ class LswbSweepTests(unittest.TestCase):
             words = result.stdout.split()
             for flag, value in (
                 ("--kv-cache-format", mode), ("--ep", "4"),
-                ("--dsv4-attn-backend", "flashmla"),
                 ("--reasoning-parser", "deepseek-v41"),
                 ("--tool-call-parser", "deepseekv41"),
             ):
@@ -4148,7 +4089,7 @@ class LswbSweepTests(unittest.TestCase):
         result = run({**graphs, "dsv4_c4_cache_format": "native"}, "bogus", "bogus")
         self.assertEqual(result.returncode, 2)
         self.assertIn("LSWB_EXECUTION must be docker or direct", result.stderr)
-        for fmt in ("native", "direct"):
+        for fmt in ("baseline", "remnant"):
             with self.subTest(v41=fmt):
                 info = {**graphs, "dsv4_c4_cache_format": "native", "kv_cache_format": fmt}
                 result = run(info, "direct", f"direct-{fmt}")
@@ -4208,17 +4149,17 @@ class LswbReplayPlanTests(unittest.TestCase):
         from scripts.modal import serve
 
         good = {
-            "tp_size": 4, "ep_size": 4, "kv_cache_format": "native", "random_seed": serve.LSWB_SEED,
+            "tp_size": 4, "ep_size": 4, "kv_cache_format": "baseline", "random_seed": serve.LSWB_SEED,
             "max_running_requests": serve.LSWB_MAX_RUN, "mem_fraction_static": 0.92,
             "cuda_graph_config": {"decode": {"bs": [1, 48, 136]}},
         }
-        serve._check_server_info(good, "native")
+        serve._check_server_info(good, "baseline")
         for key, value in (("kv_cache_format", "direct"), ("tp_size", 8),
                            ("random_seed", 1), ("max_running_requests", 256), ("ep_size", 1)):
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, key):
-                serve._check_server_info({**good, key: value}, "native")
+                serve._check_server_info({**good, key: value}, "baseline")
         with self.assertRaisesRegex(RuntimeError, "decode graphs"):
-            serve._check_server_info({**good, "cuda_graph_config": {"decode": {"bs": [1, 8]}}}, "native")
+            serve._check_server_info({**good, "cuda_graph_config": {"decode": {"bs": [1, 8]}}}, "baseline")
 
     def test_replay_stall_detection(self):
         from scripts.modal import serve
@@ -4238,13 +4179,13 @@ class LswbReplayPlanTests(unittest.TestCase):
 
         with patch.object(serve, "_check_devices") as devices:
             with patch.object(serve, "MODEL_FAMILY", "dsv4"), self.assertRaisesRegex(ValueError, "REMNANT_MODEL"):
-                serve.benchmark_lswb.local("native")
+                serve.benchmark_lswb.local("baseline")
             with patch.object(serve, "MODEL_FAMILY", "dsv41"):
                 with self.assertRaisesRegex(ValueError, "mode must be"):
                     serve.benchmark_lswb.local("invalid")
                 for low, high in ((10, 0), (0, 10), (20, 10), (10, 49)):
                     with self.subTest(low=low, high=high), self.assertRaisesRegex(ValueError, "c_low"):
-                        serve.benchmark_lswb.local("native", c_low=low, c_high=high)
+                        serve.benchmark_lswb.local("baseline", c_low=low, c_high=high)
             devices.assert_not_called()
 
 
@@ -4278,26 +4219,26 @@ class LswbReplayPlanTests(unittest.TestCase):
         return run, points, boot
 
     def test_lswb_boots_once_and_replays_matched_points_low_then_high(self):
-        run, points, boot = self._run_lswb("native")
+        run, points, boot = self._run_lswb("baseline")
         plan = json.loads((run / "c-plan.json").read_text())
         # Each live session holds 100K..600K tokens; the plan comes from the 5M-token pool.
-        self.assertEqual([p[0] for p in points], [f"native-c{plan['c_low']}", f"native-c{plan['c_high']}"])
+        self.assertEqual([p[0] for p in points], [f"baseline-c{plan['c_low']}", f"baseline-c{plan['c_high']}"])
         self.assertEqual([p[1] for p in points], [plan["c_low"], plan["c_high"]])
         self.assertLess(plan["c_low"], plan["c_high"])
         self.assertLessEqual(plan["peak_high"], 0.9 * 5_000_000)
         boot.assert_called_once()
         env = boot.call_args.args[0]
         self.assertEqual((env["SERVING_MODE"], env["LSWB_EXECUTION"], env["MAX_RUN"], env["MEM_FRAC"]),
-                         ("native", "direct", "48", "0.92"))
+                         ("baseline", "direct", "48", "0.92"))
         self.assertEqual(boot.call_args.args[3], serve_markers := boot.call_args.args[3])
         self.assertIn("CUDA out of memory", serve_markers)
 
     def test_second_arm_reuses_given_c_and_fails_if_it_cannot_fit(self):
-        run, points, _ = self._run_lswb("direct", c_low=2, c_high=3)
+        run, points, _ = self._run_lswb("remnant", c_low=2, c_high=3)
         self.assertEqual([p[1] for p in points], [2, 3])
         self.assertTrue(json.loads((run / "c-plan.json").read_text())["given"])
         with self.assertRaisesRegex(RuntimeError, "above the 3000000-token pool"):
-            self._run_lswb("direct", pool=3_000_000, c_low=30, c_high=48)
+            self._run_lswb("remnant", pool=3_000_000, c_low=30, c_high=48)
 
 
 

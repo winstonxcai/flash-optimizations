@@ -185,7 +185,10 @@ def glm_compile_owner_digest(sglang: Path) -> str:
     trees remain guarded separately before any source overlay.
     """
     digest = hashlib.sha256()
-    for name in ("benchmark/remnant/glm_artifacts.py", "srt/remnant/glm.py"):
+    for name in (
+        "benchmark/remnant/glm_artifacts.py", "srt/remnant/glm.py",
+        "kernels/ops/attention/dsa/remnant.py", "kernels/jit/include/sgl_kernel/glm_remnant_store.cuh",
+    ):
         path = sglang / "python/sglang" / name
         if not path.is_file():
             raise RuntimeError(f"Missing GLM CPU compile owner: {path}")
@@ -205,7 +208,7 @@ def snapshot_glm_artifacts(sglang: str) -> None:
             raise RuntimeError(f"Compiled base binary changed: {name}")
     # Qualified images built before the fork-owned artifact interface can still
     # supply unchanged AOT binaries, but must CPU-prepare their JIT artifacts.
-    artifact_owner = Path(sglang) / "python/sglang/benchmark/remnant/glm_artifacts.py"
+    artifact_owner = Path(sglang) / "python/sglang/kernels/ops/attention/dsa/remnant.py"
     manifest["compile_owner_digest"] = (
         glm_compile_owner_digest(Path(sglang)) if artifact_owner.is_file() else None
     )

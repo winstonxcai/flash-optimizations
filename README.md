@@ -18,19 +18,21 @@ v0.5.18 performance results do not describe v0.5.22.
 
 ## Understand the modes
 
-Native is the default. Serving accepts `native` and `direct`; the v0.5.22
-runtime exposes the same choices through `--kv-cache-format`.
+On v0.5.22, DeepSeek V4, DeepSeek V4.1 and GLM 5.3 Flash share
+`--kv-cache-format baseline|remnant`. Omission selects stock upstream dispatch.
+Remnant keeps 256 of 512 coordinates by default. Set `--kv-cache-keep-count`
+to 64 through 448 in steps of 64. Pass a JSON object to
+`--kv-cache-layer-keep-counts` to override individual zero-based cache owners.
+V4.1 shared readers inherit their owner's count.
 
-| Mode | Storage | Decode |
-|---|---|---|
-| `native` | Native | Stock FlashMLA / TileLang |
-| `direct` | Packed | Direct Packed attention |
+| Model | Remnant kernel | Bytes per row at 256 |
+|---|---|---:|
+| DeepSeek V4 | FlashMLA, FP8 C4 | 328 |
+| DeepSeek V4.1 | FlashMLA, FP4 global cache | 224 |
+| GLM 5.3 Flash | TileLang, FP8 MLA | 320 |
 
-For DeepSeek V4 the Packed record is 328 bytes; V4.1 uses its FP4 global-cache
-layout, and GLM uses its 320-byte FP8 MLA layout with TileLang. Adapter and
-reconstruction remain internal benchmark inputs. Direct supports 256 survivors;
-other retained-coordinate profiles require a supported Direct implementation
-before serving can accept them.
+GLM vision-capable checkpoints require `--language-model-only` for Remnant.
+Remnant rejects HiCache. The v0.5.18 launchers use `native` and `direct`.
 
 ## Read first
 

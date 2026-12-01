@@ -7,7 +7,7 @@ Commands (each remote run requires budget authorization):
     modal run scripts/modal/serve.py::download_model
     modal run scripts/modal/serve.py::benchmark_serving --mode native
     modal run scripts/modal/serve.py::prepare_lswb
-    modal run scripts/modal/serve.py::benchmark_lswb --mode native
+    modal run scripts/modal/serve.py::benchmark_lswb --mode baseline
     modal run scripts/modal/serve.py::prepare_glm_serving
     modal run scripts/modal/serve.py::smoke_glm_serving --run-id <unique-id>
 
@@ -49,6 +49,7 @@ from scripts.sources import compiled_source_digest as _compiled_source_digest
 from scripts.sources import integration_profile, verify_compiled_image_sources
 
 INTEGRATION = integration_profile()
+SERVING_MODES = ("baseline", "remnant") if INTEGRATION["version"] == "v0.5.22" else ("native", "direct")
 
 MODEL_FAMILY = os.environ.get("REMNANT_MODEL_FAMILY", "dsv4")
 if MODEL_FAMILY not in ("dsv4", "dsv41", "glm53") or (MODEL_FAMILY in ("glm53", "dsv41") and INTEGRATION["version"] != "v0.5.22"):
@@ -405,15 +406,15 @@ def _running_serving_server(
     volumes={str(MODEL_ROOT): model_volume, str(RESULTS_ROOT): results_volume},
 )
 def benchmark_serving(
-    mode: str = "native",
+    mode: str = SERVING_MODES[0],
     input_tokens: int = 32768,
     output_tokens: int = 2048,
     concurrency: int = 8,
     timeout_minutes: int = 60,
 ) -> str:
     """Own one server boot and call the shared client against it."""
-    if mode not in {"native", "direct"}:
-        raise ValueError("mode must be native or direct")
+    if mode not in SERVING_MODES:
+        raise ValueError(f"mode must be one of {SERVING_MODES}")
     if not 1 <= timeout_minutes <= 240:
         raise ValueError("timeout_minutes must be 1–240")
     if min(input_tokens, output_tokens, concurrency) < 1:
@@ -699,7 +700,6 @@ def _smoke_settings(port: str, mode: str, deadline: float, family: str) -> dict:
         "kv_cache_format": mode,
         "tp_size": 4,
         "ep_size": 4,
-        "kv_cache_dtype": "fp8_e4m3",
         "language_model_only": True,
         "context_length": 8192,
         "max_running_requests": 4,
@@ -707,10 +707,12 @@ def _smoke_settings(port: str, mode: str, deadline: float, family: str) -> dict:
         "max_total_num_tokens": 16384,
     }
     if family == "glm53":
-        expected.update(dsa_prefill_backend="tilelang", dsa_decode_backend="tilelang")
+        if mode == "remnant":
+            expected.update(kv_cache_dtype="fp8_e4m3", dsa_prefill_backend="tilelang", dsa_decode_backend="tilelang")
+        else:
+            expected.update(kv_cache_dtype="bfloat16", dsa_prefill_backend="flashmla_sparse", dsa_decode_backend="fa3")
     else:
         expected.update(
-            dsv4_attn_backend="flashmla",
             disable_flashinfer_autotune=True,
             reasoning_parser="deepseek-v41",
             tool_call_parser="deepseekv41",
@@ -764,7 +766,7 @@ def _glm_smoke_stages(log: str) -> list[dict]:
         str(RESULTS_ROOT): results_volume,
     },
 )
-def smoke_glm_serving(run_id: str, modes: str = "native,direct") -> dict:
+def smoke_glm_serving(run_id: str, modes: str = "baseline,remnant") -> dict:
     """Retain the historical sequential GLM entry point and result ownership."""
     if MODEL_FAMILY != "glm53":
         raise ValueError("smoke_glm_serving requires glm53")
@@ -782,8 +784,8 @@ def smoke_glm_serving(run_id: str, modes: str = "native,direct") -> dict:
 def _smoke_serving_worker(run_id: str, mode: str) -> dict:
     """One owned mode per allocation; two modes may run concurrently per account."""
     profile = _serving_smoke_profile(MODEL_FAMILY)
-    if mode not in ("native", "direct"):
-        raise ValueError("mode must be native or direct")
+    if mode not in ("baseline", "remnant"):
+        raise ValueError("mode must be baseline or remnant")
     return _run_serving_smoke(
         run_id, mode, allocation_seconds=profile.mode_seconds + 60, artifact_mode=mode
     )
@@ -793,8 +795,8 @@ def _smoke_serving_worker(run_id: str, mode: str) -> dict:
 def smoke_serving(run_id: str, mode: str) -> None:
     """Validate family/mode/weights on CPU, then schedule one bounded worker."""
     _serving_smoke_profile(MODEL_FAMILY)
-    if mode not in ("native", "direct"):
-        raise ValueError("mode must be native or direct")
+    if mode not in ("baseline", "remnant"):
+        raise ValueError("mode must be baseline or remnant")
     from scripts.modal.qualification import validate_run_id
 
     validate_run_id(run_id, max_length=101)
@@ -812,8 +814,8 @@ def _run_serving_smoke(
     """Shared health/chat/progress/cleanup contract for sequential or parallel runs."""
     profile = _serving_smoke_profile(MODEL_FAMILY)
     selected = modes.split(",")
-    if modes not in ("native,direct", "native", "direct"):
-        raise ValueError("modes must be native,direct, native, or direct")
+    if modes not in ("baseline,remnant", "baseline", "remnant"):
+        raise ValueError("modes must be baseline,remnant, baseline, or remnant")
     from scripts.modal.qualification import validate_run_id
 
     validate_run_id(run_id, max_length=101)
@@ -827,7 +829,7 @@ def _run_serving_smoke(
         raise RuntimeError(f"Expected four H200 devices, got {devices!r}")
     root = RESULTS_ROOT / f"{MODEL_FAMILY}-serving" / run_id
     if artifact_mode is not None:
-        if artifact_mode not in ("native", "direct") or modes != artifact_mode:
+        if artifact_mode not in ("baseline", "remnant") or modes != artifact_mode:
             raise ValueError(
                 "Single-worker artifact mode must match its requested mode"
             )
@@ -943,7 +945,7 @@ def _run_serving_smoke(
 # Installed extension checks (never compile inside a GPU function).
 
 
-LSWB_SERVER_MODES = {"native": "native", "direct": "direct"}
+LSWB_SERVER_MODES = {"baseline": "baseline", "remnant": "remnant"}
 LSWB_REQUESTS, LSWB_USERS = 4916, 92  # The frozen business-user-replay-v2 corpus.
 LSWB_SEED = 20260919
 LSWB_FATAL_MARKERS = ("CUDA out of memory", "NCCL error", "CUDA error", "Segmentation fault")
@@ -1242,6 +1244,10 @@ def _kernel_extensions_ready() -> bool:
         package_dir = _kernel_package_dir()
         flash_mla = package_dir / "flash_mla.py"
         flash_mla_source = flash_mla.read_text()
+        if INTEGRATION["version"] == "v0.5.22":
+            return any(package_dir.glob("flashmla_ops*.so")) and all(
+                name in flash_mla_source for name in ("remnant_store_c4", "remnant_store_fp4", "remnant_attention")
+            )
         return (
             any(package_dir.glob("flashmla_ops*.so"))
             and any(package_dir.glob("remnant_ops*.so"))
