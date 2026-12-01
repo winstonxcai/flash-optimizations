@@ -1,6 +1,9 @@
 """Pinned model metadata for serving and kernel preparation. Author: Winston Cai."""
 
+import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -79,3 +82,53 @@ def model_profile(family: str, integration: str) -> ModelProfile:
     if integration not in profile.integrations:
         raise ValueError(f"{family} requires an integration in {profile.integrations}")
     return profile
+
+
+def check_model_cache(profile: ModelProfile, model_dir: Path) -> dict:
+    """Verify the pinned shard set and Hugging Face receipts on a mounted volume."""
+    index = json.loads((model_dir / "model.safetensors.index.json").read_text())
+    names = sorted(set(index["weight_map"].values()))
+    expected_shards = profile.shards
+    if len(names) != expected_shards:
+        raise RuntimeError(
+            f"Expected {expected_shards} pinned checkpoint shards, got {len(names)}"
+        )
+    metadata_files = list(profile.metadata_files)
+    for name in names + metadata_files:
+        path = model_dir / name
+        receipt = model_dir / ".cache/huggingface/download" / (name + ".metadata")
+        if (
+            not path.is_file()
+            or path.stat().st_size == 0
+            or not receipt.is_file()
+            or receipt.read_text().splitlines()[:1] != [profile.revision]
+        ):
+            raise RuntimeError(f"missing or unpinned checkpoint file: {name}")
+    size = sum((model_dir / name).stat().st_size for name in names)
+    if (
+        profile.checkpoint_bytes is not None
+        and size != profile.checkpoint_bytes
+    ):
+        raise RuntimeError(
+            f"Expected {profile.checkpoint_bytes} checkpoint bytes, got {size}"
+        )
+    raw_config = (model_dir / "config.json").read_bytes()
+    config_digest = hashlib.sha256(raw_config).hexdigest()
+    if config_digest != profile.config_sha256:
+        raise RuntimeError(
+            f"Checkpoint config digest mismatch for {profile.repository} at {profile.revision}: "
+            f"expected {profile.config_sha256}, got {config_digest}"
+        )
+    config = json.loads(raw_config)
+    result = {
+        "revision": profile.revision,
+        "config_sha256": config_digest,
+        "shards": len(names),
+        "bytes": size,
+        "heads": config.get("text_config", config)["num_attention_heads"],
+        "layers": config.get("text_config", config).get(
+            "num_hidden_layers", len(config.get("compress_ratios", ()))
+        ),
+    }
+    print(json.dumps(result), flush=True)
+    return result

@@ -4,43 +4,27 @@
 # on the local GPU node, inside the reproducible SGLang container.
 # Author: Winston Cai.
 #
-#   serve.sh native             untouched 0731, stock 584-byte C4 (default)
-#   serve.sh direct             Packed with the model-specific Direct kernel
-#   serve.sh <mode> profile     Nsight Systems, capture waits for profiler API
-#   serve.sh <mode> stop        kill the server on $PORT
-#
-# All modes use the same production fork.
-# They use the fp4-native MoE runner (flashinfer_mxfp4), mem-frac 0.88,
-# 1M ctx cap, fp8 KV, and DeepSeek reasoning/tool parsers (needed by the
-# agentic evals; harmless for benches). Native uses the fork's default cache
-# format; direct selects the model-specific Packed storage and reader.
-#
-# GLM: MODEL_FAMILY=glm53 uses raw FP8 TileLang; TP/EP/GPUS resolve together.
-# Env overrides (all optional): MODEL_FAMILY, EP, PORT, GPUS, MASTER_PORT, TP, DECODE_CFG,
-# MEM_FRAC, CTX_LEN, MAX_RUN, CHUNK, SERVER_SEED, REQUEST_METRICS_DIR,
-# C4_KEEP_COUNT, C4_LAYER_KEEP_COUNTS, FRONTEND_DIAGNOSTICS (0 or 1),
-# DSV4_ASYNC_PREPARATION (0 or 1; default off),
-# DSV4_PREPARATION_WORKERS (1, 2 or 4; default 1), HICACHE_RATIO (positive
-# CPU-L2/device pool ratio; unset disables HiCache). Boot log:
-#   <LOG_HOST>/serve_<native|direct>.log
-# Server is left RUNNING; use "serve.sh <mode> stop" to tear it down.
+#   REMNANT_INTEGRATION=v0.5.22 serve.sh baseline
+#   REMNANT_INTEGRATION=v0.5.22 KV_CACHE_KEEP_COUNT=192 serve.sh remnant
+#   serve.sh native|direct             v0.5.18
+#   serve.sh <cache-format> [boot|profile|stop]
+# Each boot writes <LOG_HOST>/serve_<cache-format>.log. Set MODEL_FAMILY to
+# dsv4, dsv41 or glm53. v0.5.22 transports KV_CACHE_LAYER_KEEP_COUNTS as JSON.
 # =====================================================================
 set -u
+MODE=${1:-}
 DECODE_CFG_WAS_SET=${DECODE_CFG+x}
 . "$(dirname "$0")/env.sh"
 # Standalone serving must cover replay c24/c28, like the capacity drivers.
 # Keep an explicit caller override for smaller agentic workloads.
 [ -n "$DECODE_CFG_WAS_SET" ] || DECODE_CFG="$DECODE_CFG_EXT"
 
-MODE=${1:-}; ACTION=${2:-boot}
-case "$MODE" in
-  native|direct) ;;
-  *) echo "usage: $0 <native|direct> [boot|profile|stop]"; exit 1 ;;
-esac
+ACTION=${2:-boot}
 case "$ACTION" in
   boot|profile|stop) ;;
-  *) echo "usage: $0 <native|direct> [boot|profile|stop]"; exit 1 ;;
+  *) echo "usage: $0 <cache-format> [boot|profile|stop]"; exit 1 ;;
 esac
+[ "$ACTION" = stop ] || validate_launch_cache_settings || exit $?
 SERVE_LOG="$LOG_HOST/serve_${MODE}.log"  # host-side log path
 SERVE_LOG_CT=$(to_ct "$SERVE_LOG")             # same file inside container
 mkdir -p "$LOG_HOST"
@@ -153,6 +137,7 @@ for field in ("enable_hierarchical_cache", "hicache_ratio", "hicache_write_polic
 ' || exit 1
 fi
 
+if [ "$REMNANT_INTEGRATION" = v0.5.18 ]; then
 case "${STORE_IMPLEMENTATION:-}" in
   ""|triton|kernel) ;;
   *) echo "STORE_IMPLEMENTATION must be triton or kernel" >&2; exit 2 ;;
@@ -193,6 +178,20 @@ if [ -n "${STORE_IMPLEMENTATION:-}" ]; then
 from sglang.srt.server_args import ServerArgs
 assert hasattr(ServerArgs, "dsv4_c4_cache_store_implementation"), "active source lacks store override; select updated host Python source"
 ' || exit 1
+fi
+fi
+
+if [ "$REMNANT_INTEGRATION" = v0.5.22 ] && [ "$MODE" = remnant ]; then
+  docker exec -e "PYTHONPATH=/opt/sglang-runtime-fixes:$SGLANG_PY:$REPO_CT" "$CONTAINER" python3 -c '
+import sys
+from types import SimpleNamespace
+from sglang.srt.remnant.config import resolve_cache_profile
+from sglang.srt.utils.hf_transformers.config import get_config
+model, keep, overrides = sys.argv[1:]
+args = SimpleNamespace(kv_cache_format="remnant", kv_cache_keep_count=int(keep) if keep else None,
+                       kv_cache_layer_keep_counts=overrides or None)
+resolve_cache_profile(args, get_config(model, trust_remote_code=True))
+' "$MODEL_CT" "${KV_CACHE_KEEP_COUNT:-}" "${KV_CACHE_LAYER_KEEP_COUNTS:-}" || exit 1
 fi
 
 # Diagnostic exports are opt-in and belong to one boot. Probe the mounted

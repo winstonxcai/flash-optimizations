@@ -2,9 +2,8 @@
 
 Author: Winston Cai.
 
-Consumes canonical JSON/XML/log records. Historical records lacking runtime
-hashes are bound to immutable source hashes; a shallow checkout needs no old
-Git objects. Missing or changed evidence fails closed.
+Consumes canonical JSON/XML/log records using the current qualification format.
+Missing or changed evidence fails closed.
 """
 
 from __future__ import annotations
@@ -20,15 +19,7 @@ from scripts.modal.qualification import (check_sanitizer_report,
                                          read_pytest_report, validate_run_id,
                                          verify_sanitizer_artifacts)
 
-GLM_BASELINE = "9e42a0d8886dd93944dc6b47ef3bffef4e033b5a"
-# SHA256 of each exact baseline blob under python/sglang; never current HEAD.
-GLM_BASELINE_RUNTIME_HASHES = {
-    "kernels/ops/attention/dsa/tilelang_kernel.py": "54dc7149990b1afbeebd076e9d1055f7d711e1d952a18c4fc3af7cef06fb7dcf",
-    "srt/remnant/glm.py": "c1fbaba6d417c202f2643d66f978b07d6e1a165ea288b672bec0f5463732c19e",
-    "srt/remnant/glm_pool.py": "4654b6f13b44a330e43af7bb845667f7881639bc80e472e9b3b2b59de0531612",
-    "srt/remnant/reference.py": "6231ec9622623643eba8ab50d714f9433cd13672be927030c4070ae05452021e",
-    "srt/layers/layernorm.py": "98072d836e0c77312058521ee1015c80177b2c370da7408fd066eec61015ff21",
-}
+GLM_QUALIFICATION_SCHEMA = "remnant-glm-qualification-v2"
 GLM_DECODE_REQUIRED = {
     "test_packed_loader_bytes",
     "test_decode_partial_graph[8-1]",
@@ -82,18 +73,15 @@ def qualify_glm_timing(
         old = json.loads((root / "build-manifest.json").read_text())
         if result.get("model_family") != "glm53":
             raise RuntimeError(f"Not GLM qualification: {run_id}")
-        if result.get("runtime_hashes") is not None:
-            if result["runtime_hashes"] != current:
-                raise RuntimeError(f"GLM runtime hashes changed: {run_id}")
-        elif (
-            old["source_identities"]["sglang"]["commit"] != GLM_BASELINE
-            or current != GLM_BASELINE_RUNTIME_HASHES
+        if (
+            result.get("qualification_schema") != GLM_QUALIFICATION_SCHEMA
+            or old.get("glm_compile", {}).get("schema_version") != 2
+            or manifest.get("glm_compile", {}).get("schema_version") != 2
         ):
-            raise RuntimeError(
-                f"Cannot establish unchanged historical GLM runtime: {run_id}"
-            )
-        # The upstream scope changes only benchmark/baseline sources. Keep
-        # the existing Direct compiler and artifact equality gates intact.
+            raise RuntimeError(f"Unsupported GLM qualification schema: {run_id}")
+        if result.get("runtime_hashes") != current:
+            raise RuntimeError(f"GLM runtime hashes changed: {run_id}")
+        # The upstream control changes only benchmark/baseline sources.
         if phase in ("decode", "upstream-decode") and (
             (phase == "decode" and old.get("sources") != manifest.get("sources"))
             or old["glm_compile"].get("cache_files")
@@ -108,7 +96,6 @@ def qualify_glm_timing(
             "cuda",
             "cuda_python",
             "cuda_bindings",
-            "triton",
             "tilelang",
             "binaries",
         ):
@@ -116,7 +103,7 @@ def qualify_glm_timing(
                 raise RuntimeError(
                     f"GLM qualification dependency changed: {run_id}/{key}"
                 )
-        for key in ("triton", "tilelang", "attention_scale"):
+        for key in ("tilelang", "tilelang_producers", "tilelang_combines", "attention_scale"):
             if old["glm_compile"][key] != manifest["glm_compile"][key]:
                 raise RuntimeError(
                     f"GLM compiled variant identity changed: {run_id}/{key}"
@@ -198,6 +185,7 @@ def qualify_glm_timing(
                             str(v["packed"]): v["cubin_sha256"]
                             for v in manifest["glm_compile"]["tilelang"]
                             if v["heads"] == heads and v["inner"] == inner and v.get("block_i", 32) == 32
+                            and v.get("keep_count") == (256 if v["packed"] else None)
                         }
                         if json.loads(props.get("partial_cubins", "{}")) != cubins:
                             raise RuntimeError(
@@ -214,7 +202,7 @@ def qualify_glm_timing(
                 names = check_glm_sanitizer_cases(
                     ET.parse(root / f"{tool}.xml"),
                     run_id,
-                    historical=result.get("runtime_hashes") is None,
+                    historical=False,
                     allow_partial=True,
                 )
             group = groups.setdefault(tool, dict(cases=set(), runs=[]))
@@ -287,7 +275,7 @@ def check_glm_interrupted_checkpoint(
 def required_glm_sanitizer_cases(*, historical: bool) -> set[str]:
     required = {
         "test_producer_reconstruction",
-        "test_native_fp8_conversion",
+        "test_native_fp8_conversion" if historical else "test_store_fp8_conversion",
         "test_allocator_accounting",
         "test_invalid_attention",
         "test_partial_outputs",
@@ -299,7 +287,10 @@ def required_glm_sanitizer_cases(*, historical: bool) -> set[str]:
         "test_pool_lifecycle",
     }
     if not historical:
+        required -= {"test_changing_input_graph[adapter]", "test_changing_input_graph[direct]"}
+        required |= {f"test_variable_count_attention[{n}]" for n in range(64, 449, 64)}
         required |= {
+            "test_store_above_2gib", "test_changing_input_graph",
             "test_benchmark_sanitizer_bank_graph[8-2-2-33]",
             "test_benchmark_sanitizer_bank_graph[16-4-2-66]",
         }
@@ -355,6 +346,35 @@ def check_glm_sanitizer_cases(
                 or geometry.get("actual_warmup_calls_per_mode") != dimensions[1]
             ):
                 raise RuntimeError(
-                    f"Missing focused sanitizer geometry: {run_id}/{node.get('name')}"
+                f"Missing focused sanitizer geometry: {run_id}/{node.get('name')}"
                 )
+            check_glm_path_geometry(geometry, dimensions[0], dimensions[3], run_id)
     return names
+
+
+def check_glm_path_geometry(geometry: dict, heads: int, inner: int, identity: str) -> None:
+    """Bind a focused probe to the arguments observed at both factories."""
+    expected = dict(
+        heads=heads, tile_rows=32, inner_iter=inner, partial_groups=66 // inner
+    )
+    if geometry.get("path_geometry") != {"baseline": expected, "remnant": expected}:
+        raise RuntimeError(f"GLM baseline/Remnant dispatch geometry changed: {identity}")
+
+
+def check_glm_decode_bank_geometry(report: Path, identity: str) -> None:
+    """Check the observed production dispatch for every decode graph probe."""
+    tests, _ = read_pytest_report(report)
+    expected = {f"test_decode_bank_graph[{h}-{i}]": (h, i)
+                for h in (8, 16) for i in (1, 2)}
+    tests = [x for x in tests if x.get("name", "").startswith("test_decode_bank_graph[")]
+    if len(tests) != len(expected) or {x.get("name") for x in tests} != expected.keys():
+        raise RuntimeError(f"Incomplete GLM decode bank geometry: {identity}")
+    for node in tests:
+        name = node.attrib["name"]
+        heads, inner = expected[name]
+        properties = {
+            item.get("name"): item.get("value")
+            for item in node.findall("properties/property")
+        }
+        geometry = json.loads(properties.get("decode_geometry", "{}"))
+        check_glm_path_geometry(geometry, heads, inner, f"{identity}/{name}")

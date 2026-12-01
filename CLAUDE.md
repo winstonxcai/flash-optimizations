@@ -9,7 +9,8 @@ compressed attention states, integrated into SGLang and FlashMLA forks.
   [docs/agents/](docs/agents/). Review criteria: [REVIEW.md](REVIEW.md).
 - Production code lives in `third_party/sglang-v*` and `third_party/flashmla-v*`
   (v0.5.18 and v0.5.22 fork pairs, separate Git repositories); the parent holds runners, records and the report.
-- Configurations are **Native** (default) and **Packed**
+- v0.5.22 uses `--kv-cache-format baseline|remnant` and defaults to
+  `baseline`. v0.5.18 uses its original Native and Packed settings
   (`--dsv4-c4-cache-format remnant`). Target H100/SM90.
 - Before reporting work done, run something that proves it and show the
   output: the focused CPU tests, a preflight, or the named validation entry

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start one production-fork SGLang server in the foreground.
 #
-# Usage: run-server.sh <native|direct> <model> <host> <port>
+# Usage: run-server.sh <cache-format> <model> <host> <port> [SGLang flags...]
 # Author: Winston Cai.
 # The caller owns process groups, logging, and cleanup. Shared server flags
 # live here so local-container and Modal launches cannot silently diverge.
@@ -12,10 +12,6 @@ MODEL=${2:-}
 HOST=${3:-127.0.0.1}
 PORT_VALUE=${4:-}
 
-case "${STORE_IMPLEMENTATION:-}" in
-  ""|triton|kernel) ;;
-  *) echo "STORE_IMPLEMENTATION must be triton or kernel" >&2; exit 2 ;;
-esac
 [ -n "$MODEL" ] || { echo "missing model path" >&2; exit 2; }
 [ -n "$PORT_VALUE" ] || { echo "missing port" >&2; exit 2; }
 if [ -n "${SERVER_SEED:-}" ]; then
@@ -31,6 +27,7 @@ fi
 
 . "$(dirname -- "${BASH_SOURCE[0]}")/launch-config.sh"
 resolve_launch_config || exit $?
+validate_launch_cache_settings || exit $?
 
 # The local-container launcher sets this after starting us in a dedicated
 # session. Record identity before exec so cleanup can recognize this exact
@@ -62,7 +59,6 @@ args=(
   --context-length "${CTX_LEN:-1048576}"
   --max-running-requests "${MAX_RUN:-256}"
   --chunked-prefill-size "${CHUNK:-8192}"
-  --kv-cache-dtype fp8_e4m3
   --host "$HOST"
   --port "$PORT_VALUE"
   --cuda-graph-config "${DECODE_CFG:?DECODE_CFG is required}"
@@ -76,28 +72,18 @@ fi
 
 case "${MODEL_FAMILY:-dsv4}" in
   dsv4)
-    args+=(--moe-runner-backend flashinfer_mxfp4
-      --reasoning-parser deepseek-v4 --tool-call-parser deepseekv4)
+    args+=(--reasoning-parser deepseek-v4 --tool-call-parser deepseekv4)
     ;;
   dsv41)
     [ "${REMNANT_INTEGRATION:-v0.5.18}" = v0.5.22 ] || {
       echo "V4.1 requires v0.5.22" >&2; exit 2;
     }
-    [ -z "${HICACHE_RATIO:-}${C4_KEEP_COUNT:-}${C4_LAYER_KEEP_COUNTS:-}${STORE_IMPLEMENTATION:-}${REMNANT_CAPTURE_DIR:-}" ] || {
-      echo "V4.1 does not support HiCache or C4 codec overrides" >&2; exit 2;
-    }
-    args+=(--model-type llm --language-model-only
-      --moe-runner-backend flashinfer_mxfp4 --ep "$EP"
-      --dsv4-attn-backend flashmla
+    [ -z "${REMNANT_CAPTURE_DIR:-}" ] || { echo "V4.1 fixture capture is unsupported" >&2; exit 2; }
+    args+=(--model-type llm --language-model-only --ep "$EP"
       --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41)
     ;;
   glm53)
-    [ -z "${HICACHE_RATIO:-}${C4_KEEP_COUNT:-}${C4_LAYER_KEEP_COUNTS:-}${STORE_IMPLEMENTATION:-}" ] || {
-      echo "GLM Packed does not support HiCache or DeepSeek codec overrides" >&2; exit 2;
-    }
-    args+=(--model-type llm
-      --dsa-prefill-backend tilelang --dsa-decode-backend tilelang
-      --moe-runner-backend deep_gemm --ep "$EP" --language-model-only)
+    args+=(--model-type llm --ep "$EP" --language-model-only)
     if [ -n "${GLM_REASONING_PARSER:-}" ]; then
       args+=(--reasoning-parser "$GLM_REASONING_PARSER")
     fi
@@ -117,19 +103,19 @@ if [ "${REMNANT_INTEGRATION:-v0.5.18}" = v0.5.18 ]; then
   [ "$MODEL_FAMILY" = dsv4 ] || { echo "GLM requires v0.5.22" >&2; exit 2; }
   legacy_format=native
   [ "$CACHE_FORMAT" = native ] || legacy_format=remnant
-  args+=(--dsv4-c4-cache-format "$legacy_format" --dsv4-c4-cache-implementation kernel)
+  args+=(--kv-cache-dtype fp8_e4m3 --moe-runner-backend flashinfer_mxfp4
+    --dsv4-c4-cache-format "$legacy_format" --dsv4-c4-cache-implementation kernel)
+  case "${STORE_IMPLEMENTATION:-}" in
+    "") ;;
+    triton|kernel) args+=(--dsv4-c4-cache-store-implementation "$STORE_IMPLEMENTATION") ;;
+    *) echo "STORE_IMPLEMENTATION must be triton or kernel" >&2; exit 2 ;;
+  esac
+  [ -z "${C4_KEEP_COUNT:-}" ] || args+=(--dsv4-c4-cache-keep-count "$C4_KEEP_COUNT")
+  [ -z "${C4_LAYER_KEEP_COUNTS:-}" ] || args+=(--dsv4-c4-cache-layer-keep-counts "$C4_LAYER_KEEP_COUNTS")
 else
   args+=(--kv-cache-format "$CACHE_FORMAT")
-fi
-
-if [ -n "${STORE_IMPLEMENTATION:-}" ]; then
-  args+=(--dsv4-c4-cache-store-implementation "$STORE_IMPLEMENTATION")
-fi
-if [ -n "${C4_KEEP_COUNT:-}" ]; then
-  args+=(--dsv4-c4-cache-keep-count "$C4_KEEP_COUNT")
-fi
-if [ -n "${C4_LAYER_KEEP_COUNTS:-}" ]; then
-  args+=(--dsv4-c4-cache-layer-keep-counts "$C4_LAYER_KEEP_COUNTS")
+  [ -z "${KV_CACHE_KEEP_COUNT:-}" ] || args+=(--kv-cache-keep-count "$KV_CACHE_KEEP_COUNT")
+  [ -z "${KV_CACHE_LAYER_KEEP_COUNTS:-}" ] || args+=(--kv-cache-layer-keep-counts "$KV_CACHE_LAYER_KEEP_COUNTS")
 fi
 if [ -n "${HICACHE_RATIO:-}" ]; then
   # CPU L2 only. Keep layout and transfer policy explicit across both formats.
@@ -154,11 +140,15 @@ if [ -n "${REQUEST_METRICS_DIR:-}" ]; then
 fi
 
 if [ -n "${REMNANT_CAPTURE_DIR:-}" ]; then
-  [ "$MODE" = native ] || { echo "capture requires native mode" >&2; exit 2; }
+  [[ "$MODE" = native || "$MODE" = baseline ]] || { echo "capture requires the baseline cache" >&2; exit 2; }
   [ -z "${SERVER_SEED:-}" ] || [ "$SERVER_SEED" = 42 ] || { echo "native fixture capture requires SERVER_SEED=42" >&2; exit 2; }
   args+=(--disable-radix-cache --disable-overlap-schedule)
   [ -n "${SERVER_SEED:-}" ] || args+=(--random-seed 42)
 fi
+
+# Parent serving commands can override tuning defaults or add SGLang flags.
+# Retain each original argv element, including JSON and values with spaces.
+args+=("${@:5}")
 
 # Nsight attaches at launch but collects nothing until /start_profile asks
 # SGLang for CUDA_PROFILER. Do not enable startup profiling: loading weights

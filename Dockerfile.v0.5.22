@@ -22,7 +22,7 @@ RUN test "$REMNANT_INTEGRATION" = v0.5.22 \
     && test "$REMNANT_SGLANG_SOURCE" = third_party/sglang-v0.5.22 \
     && test "$REMNANT_FLASHMLA_SOURCE" = third_party/flashmla-v0.5.22 \
     && python3 -c 'import importlib.metadata, os; expected=os.environ["REMNANT_BUILT_INTEGRATION"].lstrip("v"); actual=importlib.metadata.version("sglang"); assert actual == expected or actual.startswith(expected+"."), (expected, actual)' \
-    && test -f /opt/flashmla-remnant/csrc/kernels/sm90/decode/sparse/instantiations/v4_remnant_h64.cu
+    && test -f /opt/flashmla-remnant/csrc/kernels/sm90/remnant.cu
 
 # Compile the local SM90 extensions while building the image. These layers are
 # invalidated by kernel source changes, not Python capture/client changes.
@@ -41,18 +41,14 @@ RUN set -eux; \
       -DREMNANT_FLASHMLA_SOURCE_DIR=/opt/flashmla-remnant \
       -DCMAKE_PREFIX_PATH="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)')" \
       -DCUDA_VERSION="$(python3 -c 'import torch; print(torch.version.cuda)')"; \
-    cmake --build "$build_root" --target remnant_ops --parallel 2; \
     cmake --build "$build_root" --target flashmla_ops --parallel 2; \
     package_dir="$(python3 -c 'import pathlib, sysconfig; print(pathlib.Path(sysconfig.get_paths()["purelib"]) / "sgl_kernel")')"; \
     test -f "$package_dir/__init__.py"; \
     find "$package_dir" -maxdepth 1 -type f \( -name 'remnant_ops*.so' -o -name 'flashmla_ops*.so' \) -delete; \
-    cp "$build_root"/remnant_ops*.so "$package_dir"/; \
     cp "$build_root"/flashmla_ops*.so "$package_dir"/; \
     cp /sgl-workspace/sglang-remnant/python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py "$package_dir"/flash_mla.py; \
-    test -n "$(find "$package_dir" -maxdepth 1 -type f -name 'remnant_ops*.so' -print -quit)"; \
     test -n "$(find "$package_dir" -maxdepth 1 -type f -name 'flashmla_ops*.so' -print -quit)"; \
-    grep -q remnant_buffers "$package_dir"/flash_mla.py; \
-    grep -q remnant_sparse_decode_fwd "$package_dir"/flash_mla.py; \
+    python3 -c 'from sgl_kernel.flash_mla import verify_remnant_kernels; verify_remnant_kernels()'; \
     rm -rf "$build_root"
 
 # The vendor tag bundles CUDA-Python 13.4, whose loader requests CUDA 13.4.1

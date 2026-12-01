@@ -3,10 +3,22 @@
 # Consumers: env.sh, run-server.sh, and serve.sh. Author: Winston Cai.
 
 resolve_launch_config () {
-  case "${MODE:-native}" in
-    native|direct) CACHE_FORMAT=${MODE:-native} ;;
-    *) echo "serving mode must be native or direct" >&2; return 2 ;;
+  case "${REMNANT_INTEGRATION:-v0.5.18}" in
+    v0.5.22)
+      MODE=${MODE:-baseline}
+      case "$MODE" in
+        baseline|remnant) ;;
+        *) echo "v0.5.22 cache format must be baseline or remnant" >&2; return 2 ;;
+      esac ;;
+    v0.5.18)
+      MODE=${MODE:-native}
+      case "$MODE" in
+        native|direct) ;;
+        *) echo "v0.5.18 serving mode must be native or direct" >&2; return 2 ;;
+      esac ;;
+    *) echo "Unsupported REMNANT_INTEGRATION=$REMNANT_INTEGRATION" >&2; return 2 ;;
   esac
+  CACHE_FORMAT=$MODE
   MODEL_FAMILY=${MODEL_FAMILY:-dsv4}
   case "$MODEL_FAMILY" in
     dsv4) TP=${TP:-4}; MODEL_NAME=${MODEL_NAME:-deepseek-v4-flash} ;;
@@ -39,14 +51,30 @@ resolve_launch_config () {
   fi
 }
 
+validate_launch_cache_settings () {
+  [ "${REMNANT_INTEGRATION:-v0.5.18}" = v0.5.22 ] || return 0
+  if [ "$MODE" = baseline ] && [ -n "${KV_CACHE_KEEP_COUNT:-}${KV_CACHE_LAYER_KEEP_COUNTS:-}" ]; then
+    echo "keep settings require remnant" >&2; return 2
+  fi
+  if [ "$MODE" = remnant ] && [ -n "${HICACHE_RATIO:-}" ]; then
+    echo "Remnant does not support HiCache" >&2; return 2
+  fi
+}
+
 # Keep model and serving settings named across docker exec. Values are separate
 # argv elements; spaces and JSON are never interpolated into executable text.
 ct_launch_script () {
   local name
   local -a environment=()
+  local -a cache_settings
+  if [ "$REMNANT_INTEGRATION" = v0.5.22 ]; then
+    cache_settings=(KV_CACHE_KEEP_COUNT KV_CACHE_LAYER_KEEP_COUNTS)
+  else
+    cache_settings=(STORE_IMPLEMENTATION C4_KEEP_COUNT C4_LAYER_KEEP_COUNTS)
+  fi
   for name in MODEL_FAMILY MODEL_NAME TP EP GPUS MASTER_PORT MEM_FRAC CTX_LEN \
-    MAX_RUN CHUNK MAX_TOTAL_TOKENS GLM_REASONING_PARSER REMNANT_INTEGRATION DECODE_CFG SERVER_SEED REQUEST_METRICS_DIR STORE_IMPLEMENTATION \
-    C4_KEEP_COUNT C4_LAYER_KEEP_COUNTS HICACHE_RATIO NSYS_GRAPH_TRACE DISABLE_FLASHINFER_AUTOTUNE \
+    MAX_RUN CHUNK MAX_TOTAL_TOKENS GLM_REASONING_PARSER REMNANT_INTEGRATION DECODE_CFG SERVER_SEED REQUEST_METRICS_DIR "${cache_settings[@]}" \
+    HICACHE_RATIO NSYS_GRAPH_TRACE DISABLE_FLASHINFER_AUTOTUNE \
     FRONTEND_DIAGNOSTICS DSV4_ASYNC_PREPARATION DSV4_PREPARATION_WORKERS; do
     environment+=(-e "$name=${!name-}")
   done

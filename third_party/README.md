@@ -17,8 +17,8 @@ Folder suffixes identify the SGLang integration pair, not a FlashMLA release.
 |---|---|---|---|
 | `sglang-v0.5.18/` | `71de97b264b04dcd514cf904003028aefe9775c8` | `remnant/v0.5.18` | `6687a7c` |
 | `flashmla-v0.5.18/` | `05e26647fe840b8baedae486c2d86d5ce4efeb7c` | `remnant/flashmla-v0518` | `97f3faa` |
-| `sglang-v0.5.22/` | `baa9befa381511cd4d56f83980951e5a45fffc6d` (peeled release commit) | `exp/ds41-flash/upstream-decode` | `6ba5517ea595` |
-| `flashmla-v0.5.22/` | `3620b63fc4ebe33950c50e1b7701b6607f44150e` (selected by SGLang v0.5.22) | `exp/ds41-flash/upstream-decode` | `858bb1c` |
+| `sglang-v0.5.22/` | `baa9befa381511cd4d56f83980951e5a45fffc6d` (peeled release commit) | `feat/shared/remnant-cache` | `e8d248a2037c` |
+| `flashmla-v0.5.22/` | `3620b63fc4ebe33950c50e1b7701b6607f44150e` (selected by SGLang v0.5.22) | `feat/shared/remnant-cache` | `6da3a5781203` |
 
 Both FlashMLA checkouts pin CUTLASS `147f5673d0c1c3dcf66f78d677fd647e4a020219`.
 The default remains v0.5.18; `REMNANT_INTEGRATION=v0.5.22` selects the other pair.
@@ -49,7 +49,64 @@ content hashes and nested-source identities are retained in the build manifest.
 Ordinary serving does not accept these overrides. A source check does not prove
 that an existing container's loaded binaries match; source changes need a rebuild.
 
-## Experimental V4.1 FP4 on SM90
+## Current v0.5.22 cache interface
+
+The shared v0.5.22 interface uses `--kv-cache-format baseline|remnant`.
+Omission selects upstream dispatch. Stock V4.1 on SM90 uses 584-byte FP8/BF16
+global cache rows. All three models accept `--kv-cache-keep-count` and JSON
+`--kv-cache-layer-keep-counts`. Layer IDs denote zero-based cache owners and
+shared readers inherit their owner's count. Valid counts are multiples of 64
+from 64 through 448 with a default of 256. Remnant rejects HiCache.
+GLM checkpoints with vision metadata require `--language-model-only` for Remnant.
+GLM text-only checkpoints can start without that flag.
+
+| Contract | Fork owner |
+|---|---|
+| Startup and ownership resolution | SGLang `python/sglang/srt/remnant/config.py` |
+| DeepSeek V4 C4 and V4.1 FP4 packing and attention | FlashMLA `csrc/kernels/sm90/remnant.cu` and SGLang `sgl_kernel.flash_mla` bindings |
+| GLM TileLang kernels | SGLang `kernels/ops/attention/dsa/remnant.py` and the `glm_remnant_store.cuh` and `glm_packed_decode.cuh` device helpers under `python/sglang/kernels/jit/include/sgl_kernel/` |
+| CPU configuration and launch tests | SGLang `test/registered/unit/test_glm5_mla_cache_format.py` and parent `scripts/local/test_cache_launcher.py` |
+
+Remnant stores the selected coordinates persistently and reads those pages during both prefill and decode. At keep counts of 64, 256 and 448, the logical row sizes in bytes follow.
+
+| Format | 64 | 256 | 448 |
+|---|---:|---:|---:|
+| V4 C4 FP8, bitmap and scales | 136 | 328 | 520 |
+| V4.1 FP4, bitmap and scales | 128 | 224 | 320 |
+| GLM raw FP8 and bitmap | 128 | 320 | 512 |
+
+V4.1 readers reuse the count and pages of the preceding source layer for their ratio. GLM selects the TileLang DSA backends and E4M3 cache dtype at startup. DeepSeek
+Remnant sends rank-local query heads and sink values to FlashMLA. HiCache uses
+the baseline format on these models.
+
+New benchmark and qualification records use `baseline` and `remnant`. The GLM
+TileLang build manifest enumerates all seven producer widths and all 112
+production Remnant attention partials. The upstream GLM control records its
+source separately. Earlier records retain their original protocol and labels.
+
+On SM90, packed attention rounds the unnormalized probability operand to BF16
+before multiplying by cache values and keeps the denominator in FP32. Short
+decode batches can partition long histories across SMs. Each partition writes
+one FP32 numerator, maximum and sum for the combine kernel. The partition
+workspace is bounded by the device SM count. DeepSeek benchmark protocol v3
+distinguishes these kernels from measurements of the earlier implementation.
+
+The SGLang binary owns `sgl_kernel::remnant_*` and the standalone binary owns
+`flash_mla::remnant_*`. FlashMLA defines the schemas and Meta handling in
+`csrc/api/remnant.cpp`. Use `sgl_kernel.flash_mla.verify_remnant_kernels()`
+to check the serving dispatch registrations after a build.
+
+Run the FlashMLA CPU regressions from `third_party/flashmla-v0.5.22` with
+
+```bash
+python -m pytest -q tests/test_remnant_decode_bindings.py tests/test_remnant_indices.py \
+    tests/test_remnant_attention_math.py::test_attention_cpu_contract tests/test_remnant_dispatch.py
+```
+
+The rollback is parent `e94e006c` and its recorded fork pins. From the SGLang
+checkout run `python -m pytest -q test/registered/unit/test_glm5_mla_cache_format.py`.
+
+## Historical V4.1 FP4 experiment on SM90
 
 Qualified decode-only follow-up: SGLang `8084dc44`, FlashMLA `858bb1c` unchanged.
 The isolated original Native control now carries synchronization-only corrections
@@ -111,9 +168,9 @@ memory safety or concurrency capacity. This review does not redesign prefill.
 
 The isolated `ds41-flash-packed` candidate starts from parent
 `9419d0e18e1e7677c0e48b8e40ad54bbc30010ca`; the original integration/worktrees
-remain unchanged. Its original model-specific selector is replaced in the merged
-v0.5.22 interface by `--kv-cache-format native|direct`. Native always selects the
-existing FP4 global-cache path; Direct selects Packed FP4. Both require
+were preserved. This experiment used `--kv-cache-format native|direct`.
+Its Native label selected unpruned FP4 global cache rows and its Direct label
+selected Packed FP4. Both require
 SM90 FlashMLA and V4.1 ratio-1/2 shared global caches; HiCache, distributed cache
 transfer, speculation/DSpark, replay and legacy layout overrides are rejected.
 
@@ -158,13 +215,13 @@ transfer, speculation/DSpark, replay and legacy layout overrides are rejected.
   Follow-up compute is conservatively about $14.87 before settlement, under
   the $20 ceiling with its reserve intact. All task allocations are stopped.
   Full-history prefill scratch scaling above remains a serving limitation.
-  Select `--kv-cache-format native` or restore recorded baseline pins to roll back.
+  The experiment's rollback used its `native` setting or recorded baseline pins.
 
 See the [single experiment record](../benchmarks/microbench/dsv41-flash-packed-fp4/README.md)
 for exact sources, commands, all cases, costs, failed attempts and limitations.
 Broader GitHub lint/gating statuses are separate from these focused Modal gates.
 
-## Parallel v0.5.22 integration
+## Historical v0.5.22 port
 
 Parent branch `codex/sglang-v0.5.22` starts from local `main` `6fa18c7` in
 `data/source-snapshots/sglang-v0.5.22/`. It semantically ports only the integration
@@ -200,7 +257,7 @@ retains failed baselines as well as completed core numerical, allocation and
 memcheck/racecheck/synccheck gates. HiCache GPU, full-model, distributed execution
 and serving remain pending.
 
-### Reproduce the selected profile
+### Reproduce the earlier integration
 
 These local CPU commands do not build images or allocate GPUs:
 
@@ -217,8 +274,8 @@ v0.5.22 uses `Dockerfile.v0.5.22`, image `remnant:v0.5.22`, container
 `remnant-v0522`. Container-internal paths stay unchanged. Capture requires matching
 serving-image source/profile labels for either version. Never mix compiled pairs.
 
-The kernel launcher reuses v0.5.22 serving AOT binaries, CPU-precompiles Native
-store JIT, checks SM90 payloads and Linux CPU cases, and collects strict numerical
+The kernel launcher reuses v0.5.22 serving AOT binaries, CPU-precompiles the stock baseline
+store, checks SM90 payloads and Linux CPU cases, and collects strict numerical
 and sanitizer coverage through `validate_kernels`. Profiler availability is not
 a correctness prerequisite. Its default selection includes HiCache; the archived
 core qualification explicitly deferred those four GPU cases and substituted
@@ -248,7 +305,7 @@ and hashes unchanged. Historical v0.5.18 performance is not v0.5.22 performance.
 ## Default v0.5.18 integration map
 
 Paths below are relative to the owning fork. Native is the default; Packed is
-selected by `--kv-cache-format direct` on v0.5.22 (the unchanged v0.5.18 pin uses
+selected by `--kv-cache-format remnant` on v0.5.22 (the unchanged v0.5.18 pin uses
 `--dsv4-c4-cache-format remnant --dsv4-c4-cache-implementation kernel`).
 
 | Capability | Owner and entry point | Contract / checks |
@@ -437,15 +494,14 @@ Use `git ls-tree <parent-commit> third_party/sglang-v0.5.18 third_party/flashmla
 recover an integration's exact pair. Git history remains the detailed record;
 this guide and the changelog are its curated index.
 
-## GLM-5.3-Flash candidate (v0.5.22 only)
+## Historical GLM-5.3-Flash candidate (v0.5.22 only)
 
 Author: Winston Cai.
 
-Native remains the default. `--kv-cache-format direct` selects the 320-byte
-Packed MLA pool and TileLang Direct. Adapter remains an explicit internal test
-and benchmark input. Packed requires the pinned GLM text
-geometry, FP8 KV and TileLang sparse attention. Startup rejects unsupported
-combinations before pool allocation, including a non-BF16 resolved `auto` dtype.
+This historical candidate defaulted to Native. Its `--kv-cache-format direct`
+selected the 320-byte Packed MLA pool and TileLang Direct. Adapter was a test
+and benchmark input. The candidate required the pinned GLM text geometry, FP8
+KV, TileLang sparse attention, and resolved BF16 model activations.
 
 Eleven MLA layers own two persistent planes per slot: 256 raw E4M3 bytes and
 eight uint64 bitmap words (320 bytes). Selection precedes the existing RMSNorm;
@@ -465,8 +521,8 @@ TileLang KV tile and reuses it for QK and PV. Native arithmetic is retained.
 
 The parent `scripts/modal/kernels.py` owns image preparation, execution and
 export; `scripts/modal/kernel_qualification.py` owns qualification policy.
-Set `REMNANT_INTEGRATION=v0.5.22` and `REMNANT_MODEL_FAMILY=glm53` to select
-GLM. `REMNANT_COMPILED_IMAGE` and `REMNANT_GLM_CPU_REBUILD_FROM` are mutually
+The recorded commands select GLM with `REMNANT_INTEGRATION=v0.5.22` and
+`REMNANT_MODEL_FAMILY=glm53` at the archived pins. `REMNANT_COMPILED_IMAGE` and `REMNANT_GLM_CPU_REBUILD_FROM` are mutually
 exclusive. Ordinary reuse checks remain strict; the explicit CPU rebuild can
 verify a limited, recorded formatting transition and retained AOT binaries.
 
@@ -561,15 +617,7 @@ window with page128; the runtime factory requires page256. The measured
 allocator fixture and capacity prediction already used page256.
 
 
-## Combined serving interface
-
-On v0.5.22, `--kv-cache-format {native,direct}` replaces all model-specific
-format/reader selectors. Removed flags produce ordinary unknown-option errors.
-`direct` maps to Packed C4/FlashMLA for V4, Packed FP4/FlashMLA for V4.1, and
-Packed MLA/TileLang for GLM. Native is the default. Model family is resolved from
-loaded configuration and carried through spawned-worker publication; unsupported
-Direct models/profiles fail before pool allocation. Internal Adapter and Triton
-reconstruction fixtures retain their original benchmark mode names.
+## Historical combined integration and qualification
 
 The merge candidate is `fix/glm53-flash/ds41-integration` in parent and SGLang,
 with GLM/V4.1 published heads preserved as merge ancestors. Shared parent

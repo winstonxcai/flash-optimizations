@@ -17,12 +17,18 @@ preflight_image() {
   require_marker "$root/srt/layers/attention/deepseek_v4_backend.py" observe_attention
   require_marker "$root/srt/models/deepseek_v4.py" observe_output
   package=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"] + "/sgl_kernel")')
-  for operation in flashmla_ops remnant_ops; do
+  local -a extensions=(flashmla_ops)
+  if [ "${REMNANT_INTEGRATION:-v0.5.18}" = v0.5.22 ]; then
+    python3 -c 'from sgl_kernel.flash_mla import verify_remnant_kernels; verify_remnant_kernels()'
+  else
+    extensions+=(remnant_ops)
+    require_marker "$package/flash_mla.py" remnant_sparse_decode_fwd
+  fi
+  for operation in "${extensions[@]}"; do
     compgen -G "$package/$operation*.so" >/dev/null || {
       echo "Missing baked $operation in $package" >&2; exit 1;
     }
   done
-  require_marker "$package/flash_mla.py" remnant_sparse_decode_fwd
   for operation in curl setsid timeout; do
     command -v "$operation" >/dev/null || { echo "Missing container tool: $operation" >&2; exit 1; }
   done
@@ -82,11 +88,13 @@ run_capture() {
   export SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES=1 SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
   remaining=$(remaining_seconds "$stop_at")
   # No job control: setsid keeps each recorded PID as its session/group leader.
-  setsid bash "$repo/scripts/local/run-server.sh" native "$model" 127.0.0.1 "$port" >"$root/server.log" 2>&1 &
+  capture_mode=native
+  [ "${REMNANT_INTEGRATION:-v0.5.18}" != v0.5.22 ] || capture_mode=baseline
+  setsid bash "$repo/scripts/local/run-server.sh" "$capture_mode" "$model" 127.0.0.1 "$port" >"$root/server.log" 2>&1 &
   capture_server_pid=$!
   while true; do
     kill -0 "$capture_server_pid" 2>/dev/null || {
-      echo "Native capture server exited; inspect $root/server.log" >&2; exit 1;
+      echo "Capture server ($capture_mode) exited. Inspect $root/server.log" >&2; exit 1;
     }
     remaining=$(remaining_seconds "$stop_at")
     if curl --fail --silent --output /dev/null --max-time "$(( remaining < 3 ? remaining : 3 ))" \

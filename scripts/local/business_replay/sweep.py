@@ -33,7 +33,7 @@ else:
 SETTING_NAMES = (
     "MODEL_FAMILY REMNANT_INTEGRATION CONTAINER HOST_REPO REPO_CT RESULTS_HOST SGLANG_ROOT_CT SGLANG_PY "
     "MODEL_CT MODEL_NAME MEM_FRAC TP PORT MASTER_PORT CTX_LEN MAX_RUN CHUNK DECODE_CFG "
-    "SERVER_SEED C4_KEEP_COUNT C4_LAYER_KEEP_COUNTS STORE_IMPLEMENTATION "
+    "SERVER_SEED KV_CACHE_KEEP_COUNT KV_CACHE_LAYER_KEEP_COUNTS C4_KEEP_COUNT C4_LAYER_KEEP_COUNTS STORE_IMPLEMENTATION "
     "FRONTEND_DIAGNOSTICS DSV4_ASYNC_PREPARATION DSV4_PREPARATION_WORKERS "
     "HICACHE_RATIO REPLAY_RUNNER REPLAY_ADAPTER REPLAY_DATASET REPLAY_MANIFEST "
     "REPLAY_SCHEDULER REPLAY_SESSION_POPULATION REPLAY_DRAIN_TIMEOUT REPLAY_TTFT_SLO_MS "
@@ -87,7 +87,8 @@ def concurrencies(value: str) -> list[int]:
 def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="sweep-lswb.sh", description=__doc__,
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("mode", choices=("native", "direct"), help="server mode; one boot per sweep")
+    modes = ("baseline", "remnant") if os.environ.get("REMNANT_INTEGRATION") == "v0.5.22" else ("native", "direct")
+    parser.add_argument("mode", choices=modes, help="server mode; one boot per sweep")
     parser.add_argument("--concurrencies", type=concurrencies, required=True, help="ordered distinct counts, e.g. 20,22,24,26,28,30")
     parser.add_argument("--duration-s", type=positive, default=1200, help="dispatch window per replay in seconds")
     parser.add_argument("--repeats", type=positive, default=1, help="consecutive repetitions per concurrency")
@@ -237,7 +238,12 @@ def prepare(args: argparse.Namespace, supplied: dict[str, str]) -> tuple[dict, d
     env["REPLAY_MINIMUM_SUCCESS_RATE"] = str(args.minimum_success_rate)
     if env.get("NSYS_OUTPUT") or env.get("REMNANT_CAPTURE_DIR"):
         raise ValueError("Sweep does not support profiling or latent-capture overrides")
-    if env.get("C4_KEEP_COUNT", "256") != "256" or env.get("C4_LAYER_KEEP_COUNTS"):
+    if env["REMNANT_INTEGRATION"] == "v0.5.22":
+        if args.mode == "baseline" and (env.get("KV_CACHE_KEEP_COUNT") or env.get("KV_CACHE_LAYER_KEEP_COUNTS")):
+            raise ValueError("keep settings require remnant")
+        if args.mode == "remnant" and env.get("HICACHE_RATIO"):
+            raise ValueError("Remnant does not support HiCache")
+    elif env.get("C4_KEEP_COUNT", "256") != "256" or env.get("C4_LAYER_KEEP_COUNTS"):
         raise ValueError("Native/Direct sweeps require the default 256-survivor profile")
     if args.mode == "direct":
         if env.get("STORE_IMPLEMENTATION", "kernel") != "kernel":
@@ -322,6 +328,8 @@ def check_server(info: dict, env: dict[str, str], mode: str, highest: int) -> di
     }
     if env["REMNANT_INTEGRATION"] == "v0.5.22":
         expected["kv_cache_format"] = mode
+        if env.get("KV_CACHE_KEEP_COUNT"):
+            expected["kv_cache_keep_count"] = int(env["KV_CACHE_KEEP_COUNT"])
     else:
         expected["dsv4_c4_cache_format"] = "native" if mode == "native" else "remnant"
         if mode == "direct":
