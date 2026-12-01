@@ -401,13 +401,14 @@ class ContractTests(unittest.TestCase):
             for c in contract.store_cases()
         ]
         payload = {
-            "schema_version": 2,
+            "schema_version": getattr(contract, "RESULT_SCHEMA_VERSION", 2),
             "protocol": contract.PROTOCOL,
             "status": "passed",
             "cases": records,
         }
         kernels._benchmark_cases().validate_timing(payload)
         for alter in (
+            lambda p: p.update(schema_version=p["schema_version"] - 1),
             lambda p: p["cases"].pop(),
             lambda p: p["cases"].append(p["cases"][0]),
             lambda p: p["cases"][0].update(valid=False),
@@ -443,10 +444,15 @@ class LauncherTests(unittest.TestCase):
         for function in kernels.app.registered_functions.values():
             self.assertNotIn("/models", function.spec.volumes)
 
-    def test_direct_microbench_command(self):
+    def test_microbench_command_uses_integration_store_flag(self):
         command = kernels._benchmark_command("--suite", "all")
         self.assertEqual(command[:2], [sys.executable, str(kernels.SGLANG_ROOT / "benchmark/remnant/microbench.py")])
-        self.assertEqual(command[2:], ["--native-library", str(kernels.NATIVE_LIBRARY), "--suite", "all"])
+        flag = (
+            "--baseline-store-library"
+            if kernels.INTEGRATION["version"] == "v0.5.22"
+            else "--native-library"
+        )
+        self.assertEqual(command[2:], [flag, str(kernels.BASELINE_STORE_LIBRARY), "--suite", "all"])
 
     def test_pytest_rejects_skipped_failed_and_empty_coverage(self):
         for values, accepted in (
@@ -1051,7 +1057,7 @@ class LauncherTests(unittest.TestCase):
             patch.object(kernels, "SGLANG_ROOT", sglang),
             patch.object(kernels, "FLASHMLA_ROOT", flashmla),
             patch.object(kernels, "MANIFEST", manifest),
-            patch.object(kernels, "NATIVE_LIBRARY", native),
+            patch.object(kernels, "BASELINE_STORE_LIBRARY", native),
             patch.object(kernels, "BUILD_ROOT", self.root / "build"),
             patch.object(kernels, "SANITIZER_ROOT", sanitizer.parent),
             patch.object(kernels, "SANITIZER", str(sanitizer)),
@@ -2189,8 +2195,9 @@ class PrefillReadLauncherTests(unittest.TestCase):
 
     def test_fused_prefill_timing_is_forwarded_and_validated_explicitly(self):
         if kernels.INTEGRATION["version"] == "v0.5.22":
-            with self.assertRaisesRegex(ValueError, "reads packed pages"):
-                kernels._benchmark_worker.local("fixture", suite="prefill-read", prefill_reader="fused")
+            for reader in ("direct", "fused", "split"):
+                with self.subTest(reader=reader), self.assertRaisesRegex(ValueError, "prefill_reader"):
+                    kernels._benchmark_worker.local("fixture", suite="prefill-read", prefill_reader=reader)
             return
         contract = kernels._benchmark_cases()
         payload = {"candidate": "fused"}
@@ -2225,8 +2232,9 @@ class PrefillReadLauncherTests(unittest.TestCase):
 
     def test_fused_prefill_profile_rejects_a_split_capture(self):
         if kernels.INTEGRATION["version"] == "v0.5.22":
-            with self.assertRaisesRegex(ValueError, "reads packed pages"):
-                kernels._benchmark_worker.local("fixture", suite="prefill-read", prefill_reader="fused")
+            for reader in ("direct", "fused", "split"):
+                with self.subTest(reader=reader), self.assertRaisesRegex(ValueError, "prefill_reader"):
+                    kernels._benchmark_worker.local("fixture", suite="prefill-read", prefill_reader=reader)
             return
         contract = kernels._benchmark_cases()
         case = contract.prefill_read_cases()[0].name
@@ -2273,7 +2281,7 @@ class PrefillReadLauncherTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--prefill-reader") + 1], "fused")
 
     def test_prefill_profile_application_replay_and_three_variant_coverage(self):
-        for reader in (("direct",) if kernels.INTEGRATION["version"] == "v0.5.22" else ("split", "fused")):
+        for reader in (("",) if kernels.INTEGRATION["version"] == "v0.5.22" else ("split", "fused")):
             with self.subTest(prefill_reader=reader):
                 self._check_prefill_profile_coverage(reader)
 
@@ -2286,6 +2294,8 @@ class PrefillReadLauncherTests(unittest.TestCase):
         ]
         case = ",".join(names)
         exports = []
+        v22 = kernels.INTEGRATION["version"] == "v0.5.22"
+        reader_identity = {"prefill_backend": "flashmla"} if v22 else {"prefill_reader": reader}
 
         def run(argv, output, deadline):
             if capabilities := profiler_capabilities(argv):
@@ -2300,13 +2310,13 @@ class PrefillReadLauncherTests(unittest.TestCase):
                         {
                             "status": "passed",
                             "protocol": contract.PREFILL_PROTOCOL,
-                            "config": {"keep_count": 256, "prefill_reader": reader},
+                            "config": {"keep_count": 256, **reader_identity},
                             "cases": [
                                 {
                                     "name": case_name,
                                     "capture_range": f"remnant_{case_name}_{path}",
                                     "valid": True,
-                                    "prefill_reader": reader,
+                                    **reader_identity,
                                     "path": path,
                                     "mode": contract.prefill_path_layouts()[path][
                                         "implementation"
@@ -2319,6 +2329,7 @@ class PrefillReadLauncherTests(unittest.TestCase):
                                     "common_inputs_sha256": "same-" + case_name,
                                     "expected_kernels": ["dequantize"],
                                     "minimum_launches": {"dequantize": 1},
+                                    "forbidden_launches": ["test-prohibited"],
                                 }
                                 for case_name in argv[argv.index("--case") + 1].split(
                                     ","
@@ -2369,6 +2380,11 @@ class PrefillReadLauncherTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--metrics") + 1], kernels.PREFILL_METRICS)
             self.assertNotIn("--section", argv)
         self.assertTrue(all(c.kwargs["traffic_only"] for c in summary.call_args_list))
+        for call_ in summary.call_args_list:
+            self.assertEqual(
+                call_.kwargs.get("forbidden_launches"),
+                ["test-prohibited"] if v22 else None,
+            )
         self.assertEqual(
             {(r["case"], r["mode"]) for r in record["runs"]},
             {(name, mode) for name in names for mode in contract.PREFILL_VARIANTS},
@@ -2787,8 +2803,85 @@ class GLMCPURebuildTests(unittest.TestCase):
                     )
 
 
+def focused_probe_geometry(dimensions):
+    heads, banks, queries, inner = dimensions
+    path = dict(heads=heads, tile_rows=32, inner_iter=inner, partial_groups=66 // inner)
+    return dict(heads=heads, banks=banks, queries=queries, forced_inner=inner,
+                warmup_calls=1, measured_warmup_calls=10, actual_warmup_calls_per_mode=banks,
+                path_geometry={"baseline": path, "remnant": path})
+
+
 class GLMAttentionProtocolTests(unittest.TestCase):
     """Coverage identities and model-specific dispatch must fail closed."""
+
+    def test_prefill_artifact_lookup_and_timing_gate_require_every_keep_count(self):
+        source = kernels.REPO_ROOT / "third_party/sglang-v0.5.22"
+        widths = (64, 128, 192, 256, 320, 384, 448)
+        production = [(h, i, 32) for h in (8, 16, 32, 64) for i in (1, 2, 33, 66)]
+        geometries = production + [(8, 17, 64), (16, 17, 64), (16, 9, 128)]
+        manifest = {
+            "schema_version": 2,
+            "attention_scale": 0.0625,
+            "tilelang": [],
+            "tilelang_combines": [
+                dict(heads=h, inner=i, block_i=t, source_sha256="combine")
+                for h, i, t in geometries
+            ],
+            "tilelang_producers": {str(k): "producer" for k in widths},
+            "cache_files": {
+                "/combine/device_kernel.cu": "combine",
+                "/producer/device_kernel.cu": "producer",
+                "/partial/device_kernel.cu": "partial",
+            },
+        }
+        for heads, inner, tile in geometries:
+            for count in (None, *widths) if tile == 32 else (256,):
+                identity = f"{heads}-{inner}-{tile}-{count}"
+                binary = f"/partial/{identity}/kernel.cubin"
+                entry = dict(heads=heads, inner=inner, block_i=tile, packed=count is not None,
+                             source_sha256="partial", cubin_path=binary, cubin_sha256=identity)
+                if count is not None:
+                    entry["keep_count"] = count
+                manifest["tilelang"].append(entry)
+                manifest["cache_files"][binary] = identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            with (
+                patch.object(kernels, "SGLANG_SOURCE", source),
+                patch.object(kernels, "MANIFEST", path),
+                patch.object(kernels, "_source_hashes", return_value={}),
+            ):
+                build = dict(model_family="glm53", sources={},
+                             source_identities=kernels.SOURCE_IDENTITIES)
+
+                def write(compiled):
+                    path.write_text(json.dumps({**build, "glm_compile": compiled}))
+
+                write(manifest)
+                selected = kernels._glm_prefill_variant(8, 32)
+                self.assertEqual(selected["cubin_sha256"], "8-66-32-256")
+                for mutation in ("missing", "duplicate", "wrong-width"):
+                    changed = copy.deepcopy(manifest)
+                    variants = changed["tilelang"]
+                    index = next(i for i, v in enumerate(variants)
+                                 if (v["heads"], v["inner"], v.get("keep_count")) == (8, 66, 64))
+                    if mutation == "missing":
+                        variants.pop(index)
+                    elif mutation == "duplicate":
+                        variants.append(variants[index])
+                    else:
+                        variants[index]["keep_count"] = 512
+                    write(changed)
+                    for consume in (
+                        lambda: kernels._glm_prefill_variant(8, 32),
+                        kernels._verify_glm_image,
+                        lambda: kernels._glm_timing_qualification("fixture"),
+                    ):
+                        with self.subTest(mutation=mutation), self.assertRaisesRegex(
+                            RuntimeError, "partial variants are incomplete or duplicated"
+                        ):
+                            consume()
 
     def test_qualification_import_needs_no_historical_git_objects(self):
         import importlib
@@ -2797,8 +2890,7 @@ class GLMAttentionProtocolTests(unittest.TestCase):
 
         with patch("subprocess.check_output", side_effect=AssertionError("no Git at import")):
             policy = importlib.reload(kernel_qualification)
-        self.assertEqual(len(policy.GLM_BASELINE_RUNTIME_HASHES), 5)
-        self.assertTrue(all(len(value) == 64 for value in policy.GLM_BASELINE_RUNTIME_HASHES.values()))
+        self.assertEqual(policy.GLM_QUALIFICATION_SCHEMA, "remnant-glm-qualification-v2")
 
     def test_scoped_audit_requires_helper_and_handoff_trace(self):
         for text in ("glm_packed_bytes", "glm_packed_bytes warp", "other_kernel warp CTA barrier"):
@@ -2844,15 +2936,25 @@ class GLMAttentionProtocolTests(unittest.TestCase):
         for dimensions in ((8,2,2,33),(16,4,2,66)):
             name = 'test_benchmark_sanitizer_bank_graph[' + '-'.join(map(str, dimensions)) + ']'
             node = ET.SubElement(suite, 'testcase', name=name, classname='registered.attention.unittests.test_glm5_remnant')
-            geometry = dict(zip(('heads','banks','queries','forced_inner'), dimensions), warmup_calls=1, measured_warmup_calls=10, actual_warmup_calls_per_mode=dimensions[1])
+            geometry = focused_probe_geometry(dimensions)
             ET.SubElement(ET.SubElement(node, 'properties'), 'property', name='probe_geometry', value=json.dumps(geometry))
         for node in list(suite):
             if node.get("name", "").startswith("test_changing_input_graph["):
                 suite.remove(node)
+            elif node.get("name") == "test_native_fp8_conversion":
+                node.set("name", "test_store_fp8_conversion")
         for name in ("test_changing_input_graph", "test_store_above_2gib", *(f"test_variable_count_attention[{n}]" for n in range(64, 449, 64))):
             ET.SubElement(suite, 'testcase', name=name, classname='registered.attention.unittests.test_glm5_remnant')
         suite.set('tests', str(len(suite)))
         qualification.check_glm_sanitizer_cases(tree, 'current', historical=False)
+        probe = suite.find(".//property[@name='probe_geometry']")
+        observed = json.loads(probe.attrib["value"])
+        observed["path_geometry"]["remnant"].update(inner_iter=1, partial_groups=66)
+        saved = probe.attrib["value"]
+        probe.set("value", json.dumps(observed))
+        with self.assertRaisesRegex(RuntimeError, "dispatch geometry changed"):
+            qualification.check_glm_sanitizer_cases(tree, 'wrong-split', historical=False)
+        probe.set("value", saved)
         suite[0].set('name', 'unrelated_test')
         with self.assertRaisesRegex(RuntimeError, 'missing'):
             qualification.check_glm_sanitizer_cases(tree, 'spoofed', historical=False)
@@ -2861,10 +2963,11 @@ class GLMAttentionProtocolTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             qualification.check_glm_sanitizer_cases(tree, 'skipped', historical=False)
 
-    def test_glm_command_does_not_load_deepseek_native_library(self):
+    def test_glm_command_does_not_load_deepseek_baseline_library(self):
         with patch.object(kernels, 'MODEL_FAMILY', 'glm53'):
             command = kernels._benchmark_command('--model-family', 'glm53', '--suite', 'glm-attention')
         self.assertNotIn('--native-library', command)
+        self.assertNotIn('--baseline-store-library', command)
         self.assertIn('glm-attention', command)
 
     def test_glm_sanitizer_merge_requires_clean_explicit_complete_union(self):
@@ -2872,7 +2975,11 @@ class GLMAttentionProtocolTests(unittest.TestCase):
         import xml.etree.ElementTree as ET
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manifest = dict(glm_compile=dict(triton=[], tilelang=[], attention_scale=0.0625), sanitizer={'binary_sha256':'tool'})
+            manifest = dict(
+                glm_compile=dict(schema_version=2, tilelang=[], tilelang_producers={},
+                                 tilelang_combines=[], attention_scale=0.0625),
+                sanitizer={"binary_sha256": "tool"},
+            )
             manifest_path = root / 'manifest.json'
             manifest_path.write_text(json.dumps(manifest))
             all_cases = qualification.required_glm_sanitizer_cases(historical=False)
@@ -2882,7 +2989,7 @@ class GLMAttentionProtocolTests(unittest.TestCase):
                 folder = root / 'microbench' / run / 'validation'
                 folder.mkdir(parents=True)
                 (folder / 'build-manifest.json').write_text(json.dumps(manifest))
-                (folder / 'result.json').write_text(json.dumps(dict(model_family='glm53', status='failed' if interrupted else 'passed', runtime_hashes={'kernel':'same'}, sanitizer_results={name:{'status':('failed' if interrupted else 'passed') if name==tool else 'not_selected'} for name in ('memcheck','racecheck','synccheck')})))
+                (folder / 'result.json').write_text(json.dumps(dict(model_family='glm53', qualification_schema=qualification.GLM_QUALIFICATION_SCHEMA, status='failed' if interrupted else 'passed', runtime_hashes={'kernel':'same'}, sanitizer_results={name:{'status':('failed' if interrupted else 'passed') if name==tool else 'not_selected'} for name in ('memcheck','racecheck','synccheck')})))
                 log = ('KeyboardInterrupt\n' if interrupted else '') + ('========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)\n' if tool=='racecheck' else '========= ERROR SUMMARY: 0 errors\n')
                 (folder / f'{tool}.log').write_text(log)
                 suite = ET.Element('testsuite', tests=str(len(names)), errors='0', failures='0', skipped='0')
@@ -2890,7 +2997,7 @@ class GLMAttentionProtocolTests(unittest.TestCase):
                     node = ET.SubElement(suite,'testcase',name=name,classname='registered.attention.unittests.test_glm5_remnant')
                     if name.startswith('test_benchmark_sanitizer_bank_graph['):
                         dimensions = tuple(map(int,name.split('[')[1][:-1].split('-')))
-                        geometry = dict(zip(('heads','banks','queries','forced_inner'),dimensions), warmup_calls=1,measured_warmup_calls=10,actual_warmup_calls_per_mode=dimensions[1])
+                        geometry = focused_probe_geometry(dimensions)
                         ET.SubElement(ET.SubElement(node,'properties'),'property',name='probe_geometry',value=json.dumps(geometry))
                 if interrupted:
                     ET.SubElement(suite, 'testcase', time='0.001')  # pytest interrupted-node placeholder
@@ -2906,10 +3013,24 @@ class GLMAttentionProtocolTests(unittest.TestCase):
             write_group('sync-focused','synccheck',focused)
             write_group('mem-all','memcheck',original|focused)
             ids = 'race-original,race-focused,sync-original,sync-focused,mem-all'
-            with patch.object(kernels,'RESULTS_ROOT',root), patch.object(kernels,'MANIFEST',manifest_path), patch.object(kernels,'_glm_benchmark_contract') as contract:
+            with (
+                patch.object(kernels, "RESULTS_ROOT", root),
+                patch.object(kernels, "MANIFEST", manifest_path),
+                patch.object(kernels, "_glm_benchmark_contract") as contract,
+                patch.object(kernels, "_verify_glm_compile_manifest") as verify,
+            ):
                 contract.return_value.runtime_hashes.return_value = {'kernel':'same'}
                 result = kernels._glm_timing_qualification(ids)
                 self.assertEqual(set(result['tools']['racecheck']['cases']),original|focused)
+                verify.assert_called_once_with(manifest["glm_compile"])
+                receipt = interrupted / "result.json"
+                saved_receipt = receipt.read_text()
+                older = json.loads(saved_receipt)
+                del older["qualification_schema"]
+                receipt.write_text(json.dumps(older))
+                with self.assertRaisesRegex(RuntimeError, "Unsupported GLM qualification schema"):
+                    kernels._glm_timing_qualification(ids)
+                receipt.write_text(saved_receipt)
                 with self.assertRaisesRegex(RuntimeError,'missing sanitizer gates'):
                     kernels._glm_timing_qualification(ids.replace(',race-focused',''))
                 exploratory = kernels._glm_timing_qualification(
@@ -2948,6 +3069,24 @@ class GLMAttentionProtocolTests(unittest.TestCase):
             kernels._glm_timing_qualification('')
         with self.assertRaises(ValueError):
             kernels._glm_timing_qualification('../invalid')
+
+    def test_glm_cpu_preflight_rejects_historical_checkpoint_protocol(self):
+        with (
+            patch.object(kernels, "_verify_glm_image"),
+            patch.object(kernels.results_volume, "reload"),
+            patch.object(kernels, "_glm_timing_checkpoint") as checkpoint,
+            patch.object(kernels, "_glm_benchmark_contract") as contract,
+            patch.object(kernels, "_run_context") as context,
+        ):
+            checkpoint.return_value.read_text.return_value = json.dumps(
+                {"protocol": "remnant-glm-decode-v1"}
+            )
+            contract.return_value.experiment.return_value = (
+                "remnant-glm-decode-v2", ("baseline", "remnant"), []
+            )
+            with self.assertRaisesRegex(RuntimeError, "checkpoint protocol changed"):
+                kernels._preflight_glm_timing.local("new", "qualified", "decode", False, "older")
+            context.assert_not_called()
 
 
 
@@ -4502,7 +4641,7 @@ class GLMUpstreamDecodeTests(unittest.TestCase):
 
     def test_public_dispatch_rejects_incompatible_scope_before_scheduling(self):
         base = dict(run_id="upstream", keep_count=256, modes="", suite="glm-upstream-decode",
-                    prefill_reader="split", qualification_runs="qualified", model_family="glm53",
+                    prefill_reader="", qualification_runs="qualified", model_family="glm53",
                     phase="decode", max_seconds=180)
         with (patch.object(kernels, "MODEL_FAMILY", "glm53"),
               patch.object(kernels, "_UPSTREAM_DECODE", True),
@@ -4520,8 +4659,9 @@ class GLMUpstreamDecodeTests(unittest.TestCase):
                 kernels._dispatch_benchmark(**base)
             worker.remote.assert_not_called()
             preflight.remote.side_effect = None
-            kernels._dispatch_benchmark(**base)
+            kernels._dispatch_benchmark(**{**base, "modes": "baseline,remnant"})
             self.assertEqual(preflight.remote.call_args.kwargs, {"suite": "glm-upstream-decode"})
+            self.assertEqual(worker.remote.call_args.args[2], "baseline,remnant")
             self.assertEqual(worker.remote.call_args.args[3], "glm-upstream-decode")
 
     def test_upstream_cpu_delta_owns_its_driver_stub_directory(self):
@@ -4552,11 +4692,15 @@ class GLMUpstreamDecodeTests(unittest.TestCase):
             root = Path(directory)
             folder = root / "microbench/fixture/validation"
             folder.mkdir(parents=True)
-            variants = [dict(heads=h, inner=i, packed=p, cubin_sha256=f"cubin-{h}-{i}-{p}")
-                        for h in (8, 16) for i in (1, 2) for p in (False, True)]
+            variants = [
+                dict(heads=h, inner=i, block_i=32, packed=p, keep_count=k,
+                     cubin_sha256=f"cubin-{h}-{i}-{p}-{k}")
+                for h in (8, 16) for i in (1, 2) for p, k in ((False, None), (True, 256), (True, 448))
+            ]
             manifest = dict(sources={"harness": "old"}, nvcc="compiler",
-                            glm_compile=dict(triton=[], tilelang=variants, attention_scale=.0625,
-                                             cache_files={"cached-direct": "same"},
+                            glm_compile=dict(schema_version=2, tilelang=variants, attention_scale=.0625,
+                                             tilelang_producers={}, tilelang_combines=[],
+                                             cache_files={"cached-kernel": "same"},
                                              scope_symbol_audit={"trace": "bound"}),
                             sanitizer={"binary_sha256": "sanitizer"})
             (folder / "build-manifest.json").write_text(json.dumps(manifest))
@@ -4564,6 +4708,7 @@ class GLMUpstreamDecodeTests(unittest.TestCase):
                      "========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)\n")
             (folder / "scope-audit.log").write_text(trace)
             result = dict(model_family="glm53", status="passed", runtime_hashes={"kernel": "same"},
+                          qualification_schema=qualification.GLM_QUALIFICATION_SCHEMA,
                           sanitizer_scope="glm-merge",
                           sanitizer_results={t: {"status": "passed"} for t in kernels.SANITIZER_ORDER},
                           scope_audit=dict(status="passed", filter="regex=glm_packed_(partial|bytes)",
@@ -4582,7 +4727,8 @@ class GLMUpstreamDecodeTests(unittest.TestCase):
                         h, i = map(int, name.split("[")[1][:-1].split("-"))
                         props = ET.SubElement(node, "properties")
                         for key, value in {
-                            "partial_cubins": {str(p): f"cubin-{h}-{i}-{p}" for p in (False, True)},
+                            "partial_cubins": {"False": f"cubin-{h}-{i}-False-None",
+                                               "True": f"cubin-{h}-{i}-True-256"},
                             "decode_geometry": dict(heads=h, inner=i, banks=2, queries=1, tails=[0,1,2,3],
                                                     nondefault_stream=True, launched_partitions=1,
                                                     binary_partitions=66 // i),

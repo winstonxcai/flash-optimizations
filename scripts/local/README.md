@@ -5,8 +5,8 @@
 Run from the repository root. v0.5.22 uses `baseline` and `remnant`. The
 v0.5.18 examples use their original `native` and `direct` arguments.
 
-The default pair is v0.5.18. Export `REMNANT_INTEGRATION=v0.5.22` before the
-same commands to select `third_party/{sglang,flashmla}-v0.5.22/`,
+The default pair is v0.5.18. Export `REMNANT_INTEGRATION=v0.5.22` to select
+`third_party/{sglang,flashmla}-v0.5.22/`,
 `Dockerfile.v0.5.22`, image `remnant:v0.5.22` and container `remnant-v0522`.
 Both fork HEADs and nested CUTLASS must exactly match the selected parent pins.
 Container-internal install paths stay unchanged; do not reuse binaries across
@@ -26,8 +26,8 @@ allocation. Build the image and prepare inputs before queueing GPU work.
 This sweep supports DeepSeek V4 (`MODEL_FAMILY=dsv4`) only. GLM and V4.1
 serving smokes use the maintained Modal runner.
 
-Question: does Packed improve successful requests/s under the same TTFT p90
-budget? `sweep-lswb.sh` owns one Native or Packed Direct server, calls the existing
+The sweep measures successful requests/s under the same TTFT p90 budget.
+`sweep-lswb.sh` owns one baseline or Remnant server, calls the existing
 replay client for each point, and stops only its own server on every exit path.
 No image builds, GPUQ submissions, source changes or automatic Git transfers occur.
 Implementation is split between the small shell environment adapter and
@@ -51,13 +51,13 @@ REMNANT_INTEGRATION=v0.5.22 MEM_FRAC=0.88 TP=4 \
 CONTAINER=remnant-v0522 PORT=30381 MASTER_PORT=29781 \
 REPLAY_DATASET=/absolute/path/to/records \
 REPLAY_MANIFEST=/absolute/path/to/manifest.json \
-bash scripts/local/sweep-lswb.sh direct \
+bash scripts/local/sweep-lswb.sh remnant \
   --concurrencies 20,22,24,26,28,30 --duration-s 1200 --repeats 1 \
   --tag no-hicache-slo --expected-image-id sha256:<full-image-id>
 ```
 
-Use `native` in a separate invocation with distinct ports. Do not enable HiCache
-for this first sweep: leave `HICACHE_RATIO` unset. `--help` needs no Docker/data;
+Use `baseline` in a separate invocation with distinct ports. Leave
+`HICACHE_RATIO` unset for this first sweep. `--help` needs no Docker or replay data.
 `--dry-run` performs read-only argument/source/container/data/port preflight and
 prints the resolved plan without GPU allocation or output directories. Dry-run
 permits missing GPUQ device assignments. It does not establish model startup,
@@ -227,7 +227,8 @@ The shell verifies these components in a GPU-free container, then calls the clie
 data preflight against the actual mounts. Missing prerequisites fail;
 capture never builds, pulls, patches or updates an image. Container launches use
 `--pull never`; no kernel build or production image/configuration change occurs.
-Capture stays Native, TP4/concurrency two, seed 42, with prefix reuse, overlap
+Capture uses the selected integration's baseline cache, TP4, concurrency two,
+and seed 42, with prefix reuse, overlap
 scheduling and CUDA graphs disabled for this capture process only. Sharing the
 image does not mean sharing production server settings or GPU allocations.
 
@@ -241,7 +242,7 @@ launcher does not acquire GPUQ resources or terminate competing processes.
 
 `bash scripts/local/capture-latent.sh --help` is safe locally and launches
 nothing. The same shell script runs inside the container: it rechecks mounted
-data, starts Native, polls readiness, and gives `calibrate.py capture-client`
+data, starts the baseline server, polls readiness, and gives `calibrate.py capture-client`
 only the remaining budget. It owns and cleans up the server and client process
 groups. Configuration, audit proof, writable storage, free-space and port checks
 live in `calibrate.py capture-preflight`; tensor collection and publication are
@@ -254,7 +255,7 @@ client and collector. A stale proof fails rather than being bypassed.
 After successful capture, check the real publications with the existing integration
 test in a **GPU-free** container using the same image. For this test the image must also
 include the training test dependencies (Torch, NumPy and Matplotlib). This verifies
-every configured issue/layer, quotas, all TP heads and Native output/LSE; audited
+every configured issue/layer, quotas, all TP heads and baseline output/LSE. Audited
 captures additionally verify exact cross-rank sharing. A missing or corrupt
 publication fails. Audited capture requires at least two issues for the existing
 shared-audit proof, which this check writes into the publication directory.
@@ -304,7 +305,7 @@ wheel in `third_party/wheels/`, with its upstream SHA-256 enforced. This build
 step needs no PyPI or mirror access; a normal Git pull supplies the wheel.
 The base image must still be available locally or through its registry.
 
-## Start, check and stop a server
+## Start, check and stop a v0.5.18 server
 
 Choose available GPUs and distinct ports. These examples use GPUs 4–7;
 for GPUs 0–3 use `GPUS=0,1,2,3`, `PORT=30212`, `MASTER_PORT=29638`.

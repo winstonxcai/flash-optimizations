@@ -28,6 +28,7 @@ def check_fp4_scope_audit(log: str, identity: str) -> None:
 
 FP4_CASE_COUNT = 38
 IDENTITY_FIELDS = (
+    "qualification_schema",
     "validation_suite",
     "integration",
     "base_image",
@@ -44,8 +45,8 @@ IDENTITY_FIELDS = (
     "arch",
     "binary_architectures",
     "fp4_precompile_artifacts",
-    "native_dtype",
-    "upstream_native_control",
+    "baseline_dtype",
+    "upstream_baseline_control",
     "binaries",
     "nvcc",
 )

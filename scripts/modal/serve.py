@@ -5,14 +5,15 @@ Author: Winston Cai.
 Commands (each remote run requires budget authorization):
     modal run scripts/modal/serve.py::inspect_model_cache
     modal run scripts/modal/serve.py::download_model
-    modal run scripts/modal/serve.py::benchmark_serving --mode native
+    REMNANT_INTEGRATION=v0.5.22 modal run scripts/modal/serve.py::benchmark_serving --mode baseline
     modal run scripts/modal/serve.py::prepare_lswb
     modal run scripts/modal/serve.py::benchmark_lswb --mode baseline
     modal run scripts/modal/serve.py::prepare_glm_serving
     modal run scripts/modal/serve.py::smoke_glm_serving --run-id <unique-id>
 
-Default benchmark: TP4/4xH100, Native, 32k input, 2048 output, concurrency 8;
-60-minute work limit (not an ETA). Uses the same Bash launcher as local H100s.
+Default benchmark uses TP4/4xH100, the selected integration's baseline cache,
+32k input, 2048 output, and concurrency 8. The work limit is 60 minutes.
+The benchmark uses the same Bash launcher as local H100s.
 Images use Dockerfile.v0.5.18 or Dockerfile.v0.5.22, selected by
 REMNANT_INTEGRATION. REMNANT_COMPILED_IMAGE reuses a known
 image only after CPU source verification, before overlaying Python updates.

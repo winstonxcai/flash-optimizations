@@ -13,6 +13,17 @@ records rather than this milestone log.
 
 ## Unreleased
 
+- This follow-up to parent `f536708a` pins SGLang `bf0f4e01181e` and
+  FlashMLA `f5bdb381ef89`. Fix GLM text-only startup, DeepSeek tensor-parallel
+  head dispatch, merged YAML owner validation, cutoff ties, and causal
+  prefill benchmarking. The GLM compile manifest covers all production
+  keep counts and qualification checks observed factory arguments. New
+  benchmark and qualification records use baseline and remnant labels.
+  The startup CPU gate passed 125 tests in 2.20 seconds, and the benchmark
+  CPU suite passed 162 tests with 85 GPU cases deselected. GPU builds,
+  numerical parity, sanitizer execution, and serving remain unverified.
+  Parent `e94e006c` remains the published rollback point.
+
 - Parent `5f9b370c` pins SGLang `c2ae8f243d95` and FlashMLA
   `a65824ed70aa` on `feat/shared/remnant-cache`. DeepSeek V4, V4.1 and
   GLM-5.3-Flash share `--kv-cache-format baseline|remnant` and two keep-count

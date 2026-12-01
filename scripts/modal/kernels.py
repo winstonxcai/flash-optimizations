@@ -12,7 +12,7 @@ Both have 25 store cases and 30 timing rounds. v0.5.22 compares baseline
 and remnant at every --keep-count from 64 to 448 in steps of 64.
 The legacy v0.5.18 matrix keeps its Native/Triton/Kernel paths.
 --cases chooses comma-separated fork cases. Profiles are not acceptance timing.
---suite prefill-read compares Native/Packed192/Packed256 on identical fixtures,
+--suite prefill-read compares baseline and Remnant at 192 and 256 on identical fixtures,
 under warm and rotating cache policies. v0.5.22 measures complete calls.
 The v0.5.18 suite includes reconstruction and attention stages.
 GLM: REMNANT_INTEGRATION=v0.5.22 REMNANT_MODEL_FAMILY=glm53 selects the
@@ -53,7 +53,11 @@ from pathlib import Path
 
 import modal
 
-from scripts.modal.kernel_qualification import QualificationContext
+from scripts.modal.kernel_qualification import (
+    GLM_QUALIFICATION_SCHEMA,
+    QualificationContext,
+    check_glm_decode_bank_geometry,
+)
 from scripts.modal.kernel_qualification import \
     check_glm_scope_audit as _check_glm_scope_audit
 from scripts.modal.kernel_qualification import (qualification_run_ids,
@@ -101,7 +105,7 @@ GLM_BENCHMARK_GRAPH = GLM_TEST + "::test_benchmark_bank_graph_ownership"
 GLM_DECODE_GRAPH = GLM_TEST + "::test_decode_bank_graph"
 GLM_DECODE_PARTIAL = GLM_TEST + "::test_decode_partial_graph"
 GLM_SANITIZER_GRAPH = GLM_TEST + "::test_benchmark_sanitizer_bank_graph"
-GLM_SMOKE = (GLM_TEST + "::test_producer_reconstruction", GLM_TEST + "::test_native_fp8_conversion", GLM_TEST + "::test_allocator_accounting", GLM_TEST + "::test_invalid_attention", GLM_TEST + "::test_partial_outputs",
+GLM_SMOKE = (GLM_TEST + "::test_producer_reconstruction", GLM_TEST + "::test_store_fp8_conversion", GLM_TEST + "::test_allocator_accounting", GLM_TEST + "::test_invalid_attention", GLM_TEST + "::test_partial_outputs",
              GLM_TEST + "::test_attention[3-8-8]",
              GLM_TEST + "::test_changing_input_graph", GLM_TEST + "::test_production_backend_constructor")
 GLM_SANITIZER = (*GLM_SMOKE, GLM_TEST + "::test_attention[0-1-64]", GLM_TEST + "::test_pool_lifecycle",
@@ -123,7 +127,7 @@ if MODEL_FAMILY == "glm53" and VALIDATION_SUITE != "v4":
 # Match only production FP4 store/read and FlashMLA attention, including combine
 # and FP4 prefill used by graph tests. Independent reference kernels stay outside
 # this focused instrumentation; the default full qualification is unchanged.
-DEFAULT_PREFILL_READER = ("direct" if INTEGRATION["version"] == "v0.5.22" and MODEL_FAMILY != "glm53" else "split")
+DEFAULT_PREFILL_READER = "" if INTEGRATION["version"] == "v0.5.22" else "split"
 FP4_KERNEL_PATTERN = "(store_fp4_kernel|attention_kernel)"
 
 
@@ -165,12 +169,21 @@ if modal.is_local():
 else:
     SOURCE_IDENTITIES = json.loads(os.environ["REMNANT_SOURCE_IDENTITIES"])
 RESULTS_ROOT = Path("/results")
-NATIVE_LIBRARY = Path("/opt/remnant-native-store.so")
+BASELINE_STORE_LIBRARY = Path(
+    "/opt/remnant-baseline-store.so"
+    if INTEGRATION["version"] == "v0.5.22"
+    else "/opt/remnant-native-store.so"
+)
+BASELINE_STORE_ENV = (
+    "REMNANT_BASELINE_STORE_LIBRARY"
+    if INTEGRATION["version"] == "v0.5.22"
+    else "REMNANT_NATIVE_STORE_LIBRARY"
+)
 MANIFEST = Path("/opt/remnant-build.json")
 BUILD_ROOT = Path("/opt/remnant-build")
 SANITIZER_ROOT = Path("/opt/remnant-sanitizer")
-UPSTREAM_FLASHMLA_ROOT = Path("/opt/flashmla-upstream-native")
-NATIVE_CONTROL_MANIFEST = Path("/opt/remnant-native-control.json")
+UPSTREAM_FLASHMLA_ROOT = Path("/opt/flashmla-upstream-baseline")
+BASELINE_CONTROL_MANIFEST = Path("/opt/remnant-baseline-control.json")
 UPSTREAM_FLASHMLA_SHA = "3620b63fc4ebe33950c50e1b7701b6607f44150e"
 if modal.is_local() and VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
     value = os.environ.get("REMNANT_UPSTREAM_FLASHMLA_SOURCE")
@@ -197,9 +210,9 @@ if modal.is_local() and VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
         ).strip()
         if actual != expected or dirty:
             raise RuntimeError(
-                f"Native control source mismatch at {path}: expected {expected}, actual {actual}, dirty={bool(dirty)}"
+                f"Baseline control source mismatch at {path}: expected {expected}, actual {actual}, dirty={bool(dirty)}"
             )
-    SOURCE_IDENTITIES["upstream_native"] = {
+    SOURCE_IDENTITIES["upstream_baseline"] = {
         "commit": UPSTREAM_FLASHMLA_SHA,
         "path": str(UPSTREAM_FLASHMLA_SOURCE),
     }
@@ -269,6 +282,7 @@ SANITIZER_TESTS = (
     + "::TestRemnantCudaGraph::test_fused_read_replays_changed_planes_indices_lengths_and_frequencies",
 )
 if INTEGRATION["version"] == "v0.5.22":
+    TEST_MODULES["flashmla"] = TEST_ROOT + "test_remnant_flashmla.py"
     TEST_MODULES["shared_cache_format"] = "test/registered/unit/test_glm5_mla_cache_format.py"
     CPU_TESTS = (TEST_MODULES["cache_format"], TEST_MODULES["shared_cache_format"], "test/registered/unit/utils/test_nvtx_utils.py",
                  "test/registered/unit/observability/test_req_time_stats.py")
@@ -309,15 +323,15 @@ if VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
         fp4_tests + "::test_fp4_backend_dispatch",
         TEST_MODULES["cache_format"], TEST_MODULES["shared_cache_format"],
         "benchmark/remnant/test_microbench.py::test_v41_fp4_matrix_and_timing_gate",
-        "benchmark/remnant/test_microbench.py::test_v41_native_reference_preserves_tail_and_rounds_fp8_ties",
+        "benchmark/remnant/test_microbench.py::test_v41_baseline_reference_preserves_tail_and_rounds_fp8_ties",
         "benchmark/remnant/test_microbench.py::test_v41_shared_cache_ratios",
-        "benchmark/remnant/test_microbench.py::test_v41_native_call_does_not_reuse_warmup_metadata",
+        "benchmark/remnant/test_microbench.py::test_v41_baseline_call_does_not_reuse_warmup_metadata",
     )
     SANITIZER_TESTS = tuple(
         fp4_tests + "::" + name
         for name in (
             "test_fp4_store_and_reader",
-            "test_fp4_direct",
+            "test_fp4_remnant",
             "test_fp4_graph_and_stream",
             "test_fp4_compressor_boundary",
             "test_fp4_c2_decode_store",
@@ -325,18 +339,18 @@ if VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
             "test_fp4_large_offsets",
         )
     )
-    native_tests = (
-        "benchmark/remnant/test_microbench.py::test_gpu_v41_upstream_native_comparison"
+    baseline_tests = (
+        "benchmark/remnant/test_microbench.py::test_gpu_v41_upstream_baseline_comparison"
     )
-    VALIDATION_TESTS += (native_tests,)
-    SANITIZER_TESTS += (native_tests,) + shared_cache_tests
+    VALIDATION_TESTS += (baseline_tests,)
+    SANITIZER_TESTS += (baseline_tests,) + shared_cache_tests
 
 # Decode-only qualification excludes producer, reconstruction and prefill execution.
-# Each existing control case checks Native/dense/Packed output, graph replay and
+# Each existing control case checks baseline, unpruned FP4 and Remnant output, graph replay and
 # a nondefault stream against independent cache references on a production page.
 if VALIDATION_SUITE == "v41-decode":
-    VALIDATION_TESTS = (native_tests, fp4_tests + "::test_fp4_pool_allocations")
-    SANITIZER_TESTS = (native_tests,)
+    VALIDATION_TESTS = (baseline_tests, fp4_tests + "::test_fp4_pool_allocations")
+    SANITIZER_TESTS = (baseline_tests,)
 
 V41_MERGE_SANITIZER = tuple(
     TEST_ROOT + "test_remnant_fp4.py::" + name
@@ -345,10 +359,10 @@ V41_MERGE_SANITIZER = tuple(
         'test_fp4_store_and_reader[random-256-448]',
         'test_fp4_store_and_reader[boundaries-128-64]',
         'test_fp4_store_and_reader[boundaries-128-448]',
-        'test_fp4_direct[128-64-64]',
-        'test_fp4_direct[128-64-448]',
-        'test_fp4_direct[256-64-64]',
-        'test_fp4_direct[256-64-448]',
+        'test_fp4_remnant[128-64-64]',
+        'test_fp4_remnant[128-64-448]',
+        'test_fp4_remnant[256-64-64]',
+        'test_fp4_remnant[256-64-448]',
         'test_fp4_graph_and_stream[64-64]',
         'test_fp4_graph_and_stream[64-448]',
         'test_fp4_compressor_boundary[64-1]',
@@ -401,7 +415,7 @@ _SGLANG_TEST_FILES = {
 }
 if VALIDATION_SUITE == "v41-decode":
     # The allocation and CPU fixtures import helpers from these modules.
-    _SGLANG_TEST_FILES.update((TEST_MODULES["flashmla_direct"], TEST_MODULES["pool"]))
+    _SGLANG_TEST_FILES.update((TEST_MODULES["flashmla"], TEST_MODULES["pool"]))
 
 
 def _sglang_ignored(path: Path) -> bool:
@@ -515,7 +529,9 @@ def _reuse_glm_cpu_artifacts(build: Path, deadline: float, binding_requirements:
     previous = json.loads(snapshot.read_text())
     if previous["compile_owner_digest"] != glm_compile_owner_digest(SGLANG_ROOT):
         return False
-    for path, expected in {**previous["binaries"], **previous["glm_compile"]["cache_files"]}.items():
+    compiled = previous["glm_compile"]
+    _verify_glm_compile_manifest(compiled)
+    for path, expected in {**previous["binaries"], **compiled["cache_files"]}.items():
         if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
             raise RuntimeError(f"Harness-only CPU reuse found changed artifact: {path}")
     for package,key in (("torch","torch"),("tilelang","tilelang"),
@@ -527,14 +543,11 @@ def _reuse_glm_cpu_artifacts(build: Path, deadline: float, binding_requirements:
         raise RuntimeError("Harness-only CPU reuse sanitizer/config artifact changed")
     if _run_command(["nvcc","--version"],build / "nvcc.log",deadline) != previous["nvcc"]:
         raise RuntimeError("Harness-only CPU reuse NVCC changed")
-    compiled = previous["glm_compile"]
-    expected = {(h,i,p) for h in (8,16,32,64) for i in (1,2,33,66) for p in (False,True)}
-    if {(v["heads"],v["inner"],v["packed"]) for v in compiled["tilelang"] if v.get("block_i", 32) == 32} != expected:
-        raise RuntimeError("Harness-only CPU reuse lacks maintained SM90 variants")
     Path("/opt/remnant-glm-compile.json").write_text(json.dumps(compiled,indent=2)+"\n")
     environment = _cpu_preflight_environment(build)
     _glm_launch_metadata(build,deadline,environment)
     compiled = json.loads(Path("/opt/remnant-glm-compile.json").read_text())
+    _verify_glm_compile_manifest(compiled)
     _run_command(_benchmark_command("--model-family","glm53","--suite","glm-attention","--check-imports"),
                  build / "glm-benchmark-imports.log",deadline,environment=environment)
     _run_pytest(CPU_TESTS,build,"cpu-tests",deadline,environment=environment)
@@ -598,7 +611,7 @@ def _validation_sanitizer_order(value: str) -> tuple[str, ...]:
     return tools
 
 
-def _build_upstream_native_control(
+def _build_upstream_baseline_control(
     build: Path, deadline: float, cpu_environment: dict[str, str]
 ) -> None:
     """Build the original selected upstream package on CPU. Author: Winston Cai.
@@ -623,24 +636,24 @@ def _build_upstream_native_control(
             "sys.argv=['setup.py', 'build_ext', '--inplace']; "
             "runpy.run_path('setup.py', run_name='__main__')",
         ],
-        build / "upstream-native-build.log",
+        build / "upstream-baseline-build.log",
         deadline,
         environment=environment,
     )
     matches = list((UPSTREAM_FLASHMLA_ROOT / "flash_mla").glob("cuda*.so"))
     if len(matches) != 1:
-        raise RuntimeError(f"Upstream Native expected one cuda binary: {matches}")
+        raise RuntimeError(f"Upstream baseline expected one CUDA binary: {matches}")
     binary = matches[0].resolve()
     listing = _run_command(
         ["cuobjdump", "--list-elf", str(binary)],
-        build / "upstream-native-architectures.log",
+        build / "upstream-baseline-architectures.log",
         deadline,
     )
     architectures = sorted(set(re.findall(r"sm_[0-9]+[a-z]?", listing)))
     if architectures != ["sm_90a"]:
-        raise RuntimeError(f"Upstream Native has unexpected targets: {architectures}")
+        raise RuntimeError(f"Upstream baseline has unexpected targets: {architectures}")
     python = UPSTREAM_FLASHMLA_ROOT / "flash_mla/flash_mla_interface.py"
-    NATIVE_CONTROL_MANIFEST.write_text(
+    BASELINE_CONTROL_MANIFEST.write_text(
         json.dumps(
             {
                 "source_commit": UPSTREAM_FLASHMLA_SHA,
@@ -783,7 +796,7 @@ def _build_image() -> None:
     # Content identity includes dirty submitted sources, not just Git commits.
     sources = _source_hashes()
     if VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
-        _build_upstream_native_control(build, deadline, cpu_environment)
+        _build_upstream_baseline_control(build, deadline, cpu_environment)
     # The v0.5.22 serving Dockerfile already compiled these exact extensions.
     if INTEGRATION["version"] == "v0.5.22":
         package = Path(sysconfig.get_paths()["purelib"]) / "sgl_kernel"
@@ -829,20 +842,20 @@ def _build_image() -> None:
             binaries.append(destination)
         shutil.copy2(aot / "python/sgl_kernel/flash_mla.py", package / "flash_mla.py")
     if MODEL_FAMILY != "glm53":
-        # 3. Precompile the Native store using the fork's dependency-valid cache.
+        # 3. Precompile the baseline store using the fork's dependency-valid cache.
         from sglang.kernels.jit.utils.compile.cache import find_prebuilt
         from sglang.kernels.ops.attention.dsv4.compress import \
             _jit_compress_norm_rope_module
 
         with override_jit_cuda_arch(9, 0, "a"):
-            native_options = {}
+            baseline_options = {}
             if INTEGRATION["version"] == "v0.5.22":
                 from sglang.kernels.ops.attention.dsv4.kv_layout import \
                     KVLayout
 
-                native_options["layout"] = KVLayout.V4
+                baseline_options["layout"] = KVLayout.V4
             _jit_compress_norm_rope_module(
-                torch.float32, 512, 64, 64, False, **native_options
+                torch.float32, 512, 64, 64, False, **baseline_options
             )
         cache = Path(os.environ["SGLANG_JIT_CACHE_DIR"])
         scopes = {p.parent.parent for p in cache.rglob("*.so")}
@@ -853,13 +866,13 @@ def _build_image() -> None:
         }
         if len(libraries) != 1:
             raise RuntimeError(
-                f"Expected one dependency-valid Native library, found {libraries}"
+                f"Expected one dependency-valid baseline library, found {libraries}"
             )
-        shutil.copy2(libraries.pop(), NATIVE_LIBRARY)
-        binaries.append(NATIVE_LIBRARY)
+        shutil.copy2(libraries.pop(), BASELINE_STORE_LIBRARY)
+        binaries.append(BASELINE_STORE_LIBRARY)
     if VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
         # Compile these after resolving the compressor library: the JIT cache
-        # now contains three valid modules rather than a single Native store.
+        # now contains three valid modules rather than a single baseline store.
         from sglang.kernels.ops.attention.dsv4.attn import _jit_fused_store_module
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 
@@ -872,7 +885,7 @@ def _build_image() -> None:
             library = find_prebuilt(scope=scope, module_name=scope.parent.name)
             if library is not None and library not in binaries:
                 binaries.append(library)
-        control = json.loads(NATIVE_CONTROL_MANIFEST.read_text())
+        control = json.loads(BASELINE_CONTROL_MANIFEST.read_text())
         binaries.append(Path(control["binary"]))
     binary_architectures = {}
     if INTEGRATION["version"] == "v0.5.22":
@@ -905,7 +918,7 @@ def _build_image() -> None:
                      build / "glm-sm90-compile.log", deadline, environment=cpu_environment)
         compile_path = Path("/opt/remnant-glm-compile.json")
         compiled = json.loads(compile_path.read_text())
-        _verify_glm_tilelang_producers(compiled)
+        _verify_glm_compile_manifest(compiled)
         entrypoints = {}
         probe_sources = {}
         current = {v["source_sha256"]: v for v in compiled["tilelang"]}
@@ -929,7 +942,7 @@ def _build_image() -> None:
             )
         compiled["scope_symbol_audit"] = dict(filter="regex=glm_packed_(partial|bytes)",
             partial_sources=entrypoints, probe_sources=probe_sources,
-            excluded="Unchanged Native, combine and framework kernels")
+            excluded="Baseline, combine and framework kernels")
         compile_path.write_text(json.dumps(compiled, indent=2) + "\n")
     else:
         model_config = None
@@ -944,7 +957,7 @@ def _build_image() -> None:
             Path("/opt/remnant-0731-config.json").write_bytes(payload)
             model_config = {"revision": revision, "sha256": digest, "url": url}
     if VALIDATION_SUITE in ("v41-fp4", "v41-decode"):
-        # Compile every new core format/geometry on CPU before an H100 exists.
+        # Prepare the upstream C2 producer used before the FlashMLA Remnant store.
         code = """
 import triton
 from triton.compiler import ASTSource
@@ -1048,6 +1061,11 @@ print('FP4 CPU SM90 precompilation passed')
         "fp4_scope_symbols": fp4_scope_symbols,
         "glm_compile": (json.loads(Path("/opt/remnant-glm-compile.json").read_text()) if MODEL_FAMILY == "glm53" else None),
         "validation_suite": VALIDATION_SUITE,
+        "qualification_schema": (
+            "remnant-v41-qualification-v2"
+            if VALIDATION_SUITE in ("v41-fp4", "v41-decode")
+            else None
+        ),
         "coverage": {
             "validation": VALIDATION_TESTS,
             "cpu": CPU_TESTS,
@@ -1080,7 +1098,7 @@ print('FP4 CPU SM90 precompilation passed')
         "sanitizer": sanitizer_identity,
         "arch": "sm_90a",
         "binary_architectures": binary_architectures,
-        "native_dtype": "bfloat16" if MODEL_FAMILY == "glm53" else "float32",
+        "baseline_dtype": "bfloat16" if MODEL_FAMILY == "glm53" else "float32",
         "tilelang": importlib.metadata.version("tilelang") if MODEL_FAMILY == "glm53" else None,
         "fp4_precompile_artifacts": (
             {
@@ -1091,8 +1109,8 @@ print('FP4 CPU SM90 precompilation passed')
             if VALIDATION_SUITE in ("v41-fp4", "v41-decode")
             else {}
         ),
-        "upstream_native_control": (
-            json.loads(NATIVE_CONTROL_MANIFEST.read_text())
+        "upstream_baseline_control": (
+            json.loads(BASELINE_CONTROL_MANIFEST.read_text())
             if VALIDATION_SUITE in ("v41-fp4", "v41-decode")
             else None
         ),
@@ -1298,11 +1316,19 @@ kernel_image = (
             + f"{SGLANG_ROOT / 'python'}:{REMOTE_REPO}",
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "REMNANT_NATIVE_CONTROL_MANIFEST": str(NATIVE_CONTROL_MANIFEST),
+            **(
+                {"REMNANT_BASELINE_CONTROL_MANIFEST": str(BASELINE_CONTROL_MANIFEST)}
+                if VALIDATION_SUITE in ("v41-fp4", "v41-decode")
+                else {}
+            ),
             "TORCH_CUDA_ARCH_LIST": "9.0",
             "SGLANG_JIT_CACHE_DIR": "/opt/remnant-jit",
             "REMNANT_FLASHMLA_SOURCE_DIR": str(FLASHMLA_ROOT),
-            "REMNANT_NATIVE_STORE_LIBRARY": str(NATIVE_LIBRARY),
+            **(
+                {BASELINE_STORE_ENV: str(BASELINE_STORE_LIBRARY)}
+                if MODEL_FAMILY != "glm53"
+                else {}
+            ),
             "REMNANT_BUILD_MANIFEST_PATH": str(MANIFEST),
             "REMNANT_VALIDATION_TIMEOUT_S": str(VALIDATION_TIMEOUT_S),
             "REMNANT_MODEL_CONFIG": "/opt/remnant-0731-config.json",
@@ -1368,6 +1394,7 @@ _GPU = {
     # over a nonempty path fails Modal startup; retain its verified image cache.
     "volumes": {
         str(RESULTS_ROOT): results_volume,
+        # v0.5.22 baseline prefill uses the upstream Triton dequantizer.
         **({"/triton-cache": triton_volume} if MODEL_FAMILY != "glm53" and VALIDATION_SUITE not in ("v41-fp4", "v41-decode") else {}),
     },
 }
@@ -1461,9 +1488,13 @@ def _preflight_glm_timing(
     allow_incomplete: bool, resume_run: str, suite: str = "glm-attention",
 ) -> dict | None:
     """Check existing GLM receipts before scheduling its GPU worker."""
+    _verify_glm_image()
     results_volume.reload()
     if resume_run:
-        _glm_timing_checkpoint(resume_run)
+        checkpoint = json.loads(_glm_timing_checkpoint(resume_run).read_text())
+        protocol, _, _ = _glm_benchmark_contract().experiment(suite, phase)
+        if checkpoint.get("protocol") != protocol:
+            raise RuntimeError(f"GLM checkpoint protocol changed: {resume_run}")
     if phase in ("prefill", "prefill-small"):
         if qualification_runs:
             raise ValueError("Fresh prefill qualifies its selected cubins in the worker")
@@ -1484,6 +1515,14 @@ def _preflight_glm_timing(
     return record["qualification"]
 
 
+def _validate_prefill_reader(reader: str, *, is_prefill: bool) -> None:
+    if INTEGRATION["version"] == "v0.5.22":
+        if reader:
+            raise ValueError("v0.5.22 prefill uses FlashMLA without a prefill_reader option")
+    elif reader != "split" and (reader != "fused" or not is_prefill):
+        raise ValueError("prefill_reader must be split, or fused with suite prefill-read")
+
+
 def _dispatch_benchmark(
     run_id: str, keep_count: int, modes: str, suite: str,
     prefill_reader: str, qualification_runs: str,
@@ -1493,6 +1532,8 @@ def _dispatch_benchmark(
 ) -> str:
     if model_family != MODEL_FAMILY:
         raise ValueError("--model-family must match REMNANT_MODEL_FAMILY")
+    if INTEGRATION["version"] == "v0.5.22":
+        _validate_prefill_reader(prefill_reader, is_prefill=suite == "prefill-read")
     preflight = None
     upstream = suite == "glm-upstream-decode"
     if upstream and (not _UPSTREAM_DECODE or model_family != "glm53" or phase != "decode"
@@ -1502,11 +1543,11 @@ def _dispatch_benchmark(
         raise ValueError("Upstream image requires suite glm-upstream-decode")
     if model_family == "glm53":
         if (
-            suite not in ("glm-attention", "glm-upstream-decode") or modes not in ("", "upstream,direct" if upstream else "native,direct")
-            or keep_count != 256 or prefill_reader != "split"
+            suite not in ("glm-attention", "glm-upstream-decode") or modes not in ("", "baseline,remnant")
+            or keep_count != 256 or prefill_reader
             or phase not in ("all", "decode", "prefill", "prefill-small")
         ):
-            raise ValueError("GLM requires its attention suite and Native/Direct paths")
+            raise ValueError("GLM requires its attention suite and baseline and Remnant modes")
         if not upstream and (phase in ("prefill", "prefill-small")) != _GLM_PREFILL_H200:
             raise ValueError("GLM prefill scopes require the H200 image selection")
         if allow_incomplete_qualification and phase != "all":
@@ -1600,8 +1641,8 @@ def _benchmark_worker(
             raise ValueError("GLM prefill scopes require REMNANT_GLM_PREFILL_H200=1")
         if (phase == "decode" or prefill_h200) and allow_incomplete_qualification:
             raise ValueError(f"{phase} timing requires qualification")
-        if suite not in ("glm-attention", "glm-upstream-decode") or keep_count != 256 or modes not in ("", "upstream,direct" if upstream else "native,direct") or prefill_reader != "split":
-            raise ValueError("GLM timing requires --suite glm-attention and exactly native,direct")
+        if suite not in ("glm-attention", "glm-upstream-decode") or keep_count != 256 or modes not in ("", "baseline,remnant") or prefill_reader:
+            raise ValueError("GLM timing requires glm-attention or glm-upstream-decode and baseline,remnant")
         limit = _GLM_PREFILL_TIMEOUT_S - 60 if phase == "prefill" else 1140
         if not 60 <= max_seconds <= limit:
             raise ValueError(f"GLM timing max_seconds must be between 60 and {limit}")
@@ -1625,6 +1666,8 @@ def _benchmark_worker(
             )
             if not prefill_h200 and not upstream:
                 _run_pytest((GLM_DECODE_GRAPH if phase == "decode" else GLM_BENCHMARK_GRAPH,), root, "benchmark-graphs", deadline)
+                if phase == "decode":
+                    check_glm_decode_bank_geometry(root / "benchmark-graphs.xml", run_id)
             argv = _benchmark_command("--model-family", "glm53", "--suite", suite,
                                       "--phase", phase, "--packed-prefill-tile", str(packed_prefill_tile),
                                       "--output", str(root / "timing"),
@@ -1633,7 +1676,7 @@ def _benchmark_worker(
                 checkpoint = _glm_timing_checkpoint(resume_run)
                 argv += ["--resume", str(checkpoint)]
                 record["resume_run"] = resume_run
-            record.update(command=argv, modes=("upstream", "direct") if upstream else ("native", "direct"), suite=suite)
+            record.update(command=argv, modes=("baseline", "remnant"), suite=suite)
             _run_command(argv, root / "timing.log", deadline)
             contract = _glm_benchmark_contract()
             first = json.loads((root / "timing.json").read_text())
@@ -1650,7 +1693,7 @@ def _benchmark_worker(
                     raise RuntimeError("Prefill confirmation changed source or artifact identity")
                 ratios = {
                     a["name"]: [
-                        row["paired_ratios"]["direct_over_native"]["median"]
+                        row["paired_ratios"]["remnant_over_baseline"]["median"]
                         for row in (a, b)
                     ]
                     for a, b in zip(first["cases"], second["cases"], strict=True)
@@ -1677,7 +1720,7 @@ def _benchmark_worker(
                 "V4.1 timing requires baseline,remnant modes and a supported keep count"
             )
         if prefill_reader != DEFAULT_PREFILL_READER:
-            raise ValueError("FP4 timing uses the Direct decode paths")
+            raise ValueError("V4.1 decode has no selectable prefill reader")
         results_volume.reload()
         with _run_context(run_id, "timing", RUN_BUDGETS_S["timing"]) as (
             root,
@@ -1703,14 +1746,7 @@ def _benchmark_worker(
         return str(root)
     if qualification_runs:
         raise ValueError("qualification_runs is only supported by v41-fp4-decode")
-    if INTEGRATION["version"] == "v0.5.22" and prefill_reader == "fused":
-        raise ValueError("v0.5.22 prefill reads packed pages in FlashMLA")
-    if prefill_reader not in (DEFAULT_PREFILL_READER, "fused") or (
-        not is_prefill and prefill_reader != DEFAULT_PREFILL_READER
-    ):
-        raise ValueError(
-            "prefill_reader must be split, or fused with suite prefill-read"
-        )
+    _validate_prefill_reader(prefill_reader, is_prefill=is_prefill)
     if suite not in ("all", "prefill-read") or (
         is_prefill and (modes or keep_count != 256)
     ):
@@ -1750,7 +1786,10 @@ def _benchmark_worker(
             command=argv, keep_count=keep_count, modes=selected_modes, suite=suite
         )
         if is_prefill:
-            record["prefill_reader"] = ("direct" if INTEGRATION["version"] == "v0.5.22" else prefill_reader)
+            if INTEGRATION["version"] == "v0.5.22":
+                record["prefill_backend"] = "flashmla"
+            else:
+                record["prefill_reader"] = prefill_reader
         _run_command(argv, root / "timing.log", deadline)
         timing = json.loads((root / "timing.json").read_text())
         if is_prefill:
@@ -1803,7 +1842,7 @@ def validate_kernels(
         ):
             raise ValueError("Corrective cases must belong to the selected model's test module")
         if MODEL_FAMILY != "glm53":
-            allowed = {"test_fp4_store_and_reader", "test_fp4_direct", "test_fp4_graph_and_stream", "test_fp4_compressor_boundary", "test_fp4_fragment_masks", "test_fp4_c2_decode_store", "test_fp4_large_offsets", "test_fp4_startup_contract", "test_fp4_backend_dispatch", "test_fp4_pool_allocations"}
+            allowed = {"test_fp4_store_and_reader", "test_fp4_remnant", "test_fp4_graph_and_stream", "test_fp4_compressor_boundary", "test_fp4_fragment_masks", "test_fp4_c2_decode_store", "test_fp4_large_offsets", "test_fp4_startup_contract", "test_fp4_backend_dispatch", "test_fp4_pool_allocations"}
             if any(case.split("::", 1)[1].split("[", 1)[0] not in allowed for case in selected_tests):
                 raise ValueError("FP4 corrective cases must use an allowlisted test ID")
     else:
@@ -1855,6 +1894,7 @@ def validate_kernels(
         record["selected_sanitizer_tools"] = selected_tools
         record["sanitizer_qualification_complete"] = False
         if MODEL_FAMILY == "glm53":
+            record["qualification_schema"] = GLM_QUALIFICATION_SCHEMA
             record["runtime_hashes"] = _glm_benchmark_contract().runtime_hashes(SGLANG_ROOT / "python/sglang")
         record["sanitizer_order"] = tool_order
         if sanitizer:
@@ -1909,13 +1949,10 @@ def validate_kernels(
             record["sanitizer_tool"] = tool
             if MODEL_FAMILY == "glm53":
                 compiled = manifest.get("glm_compile")
-                expected_variants = {(h, i, p) for h in (8, 16, 32, 64) for i in (1, 2, 33, 66) for p in (False, True)}
-                if not compiled or compiled.get("attention_scale") != 0.0625 or {(v["heads"], v["inner"], v["packed"]) for v in compiled["tilelang"] if v.get("block_i", 32) == 32} != expected_variants:
-                    raise RuntimeError("Incomplete CPU-compiled GLM TileLang variants")
+                _verify_glm_compile_manifest(compiled)
                 for path, expected in compiled["cache_files"].items():
                     if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
                         raise RuntimeError(f"GLM compiled cache artifact changed: {path}")
-                _verify_glm_tilelang_producers(compiled)
                 record["glm_compile"] = compiled
             environment["REMNANT_ALLOCATION_REPORT"] = str(root / "allocation.json")
             shutil.copy2("/opt/remnant-glm-config.json" if MODEL_FAMILY == "glm53" else "/opt/remnant-0731-config.json", root / "model-config.json")
@@ -2000,10 +2037,7 @@ def validate_kernels(
             allocation = json.loads((root / "allocation.json").read_text())
             if allocation["status"] != "passed" or {
                 r["mode"] for r in allocation["modes"]
-            } != (
-                {"native", "direct"} if MODEL_FAMILY == "glm53"
-                else {"baseline", "remnant"}
-            ):
+            } != {"baseline", "remnant"}:
                 raise RuntimeError("Incomplete real-allocation coverage")
             record["allocation"] = allocation
         if sanitizer and sanitizer_scope in ("glm-decode", "glm-merge"):
@@ -2023,7 +2057,7 @@ def validate_kernels(
             if not symbols or symbols["filter"] != "regex=" + FP4_KERNEL_PATTERN:
                 raise RuntimeError("Missing CPU-verified FP4 instrumentation symbols")
             audit_prefix = _fp4_sanitizer_prefix("racecheck", trace=True)
-            _run_pytest((TEST_ROOT + "test_remnant_fp4.py::test_fp4_direct[128-64-448]",),
+            _run_pytest((TEST_ROOT + "test_remnant_fp4.py::test_fp4_remnant[128-64-448]",),
                         root, "scope-audit", min(deadline, time.monotonic() + 180),
                         prefix=audit_prefix)
             audit_log = (root / "scope-audit.log").read_text()
@@ -2042,7 +2076,7 @@ def validate_kernels(
                 prefix = (SANITIZER, "--tool", tool, "--error-exitcode", "1")
                 if sanitizer_scope in ("glm-decode", "glm-merge"):
                     # Distinct Packed entrypoints include their inline helper.
-                    # One exact production CTA per bank; stock Native partial
+                    # One exact production CTA per bank; stock baseline partial
                     # is the control. Full attention has its own numerical gate.
                     prefix += ("--kernel-name", "regex=glm_packed_(partial|bytes)", "--print-level", "info")
                 if sanitizer_scope == "v41-merge":
@@ -2057,10 +2091,15 @@ def validate_kernels(
                     tool_environment = dict(environment)
                     if sanitizer_scope in ("glm-decode", "glm-merge"):
                         tool_environment["PYTEST_ADDOPTS"] = "--full-trace -o faulthandler_timeout=120"
-                    _run_pytest((GLM_TEST + "::test_packed_loader_bytes", GLM_DECODE_PARTIAL) if sanitizer_scope == "glm-decode"
-                                else (selected_tests if stage == "corrective" else SANITIZER_TESTS),
-                                root, tool, deadline, prefix=prefix,
-                                environment=tool_environment if sanitizer_scope in ("glm-decode", "glm-merge") else None)
+                    instrumented_tests = selected_tests if stage == "corrective" else SANITIZER_TESTS
+                    if sanitizer_scope == "glm-decode":
+                        instrumented_tests = (GLM_TEST + "::test_packed_loader_bytes", GLM_DECODE_PARTIAL)
+                    _run_pytest(
+                        instrumented_tests, root, tool, deadline, prefix=prefix,
+                        environment=tool_environment if sanitizer_scope in ("glm-decode", "glm-merge") else None,
+                    )
+                    if GLM_DECODE_GRAPH in instrumented_tests:
+                        check_glm_decode_bank_geometry(root / f"{tool}.xml", f"{run_id}/{tool}")
                 except TimeoutError:
                     # The boundary may expire between this loop and the command
                     # check. No process started; return this tool to not_run.
@@ -2132,14 +2171,7 @@ def profile_kernels(
         raise ValueError(f"max_seconds must be between 300 and {PROFILE_MAX_BUDGET_S}")
     contract = _benchmark_cases()
     is_prefill = suite == "prefill-read"
-    if INTEGRATION["version"] == "v0.5.22" and prefill_reader == "fused":
-        raise ValueError("v0.5.22 prefill reads packed pages in FlashMLA")
-    if prefill_reader not in (DEFAULT_PREFILL_READER, "fused") or (
-        not is_prefill and prefill_reader != DEFAULT_PREFILL_READER
-    ):
-        raise ValueError(
-            "prefill_reader must be split, or fused with suite prefill-read"
-        )
+    _validate_prefill_reader(prefill_reader, is_prefill=is_prefill)
     if suite not in ("all", "prefill-read") or (
         is_prefill and (modes or keep_count != 256)
     ):
@@ -2246,6 +2278,16 @@ def profile_kernels(
                     raise RuntimeError(f"Invalid profile operation: {name}/{case_name}")
                 if is_prefill:
                     expected = contract.prefill_path_layouts()[mode]
+                    config = capture["config"]
+                    if INTEGRATION["version"] == "v0.5.22":
+                        backend_matches = (
+                            config.get("prefill_backend") == item.get("prefill_backend") == "flashmla"
+                        )
+                    else:
+                        backend_matches = (
+                            config.get("prefill_reader", "split")
+                            == item.get("prefill_reader", "split") == prefill_reader
+                        )
                     if (
                         capture.get("protocol") != contract.PREFILL_PROTOCOL
                         or item.get("mode") != expected["implementation"]
@@ -2253,9 +2295,7 @@ def profile_kernels(
                         != (expected["packed_keep_count"] or 256)
                         or item.get("path_layouts") != contract.prefill_path_layouts()
                         or item.get("capture_range") != f"remnant_{case_name}_{mode}"
-                        or capture.get("config", {}).get("prefill_reader", "split")
-                        != ("direct" if INTEGRATION["version"] == "v0.5.22" else prefill_reader)
-                        or item.get("prefill_reader", "split") != capture["config"].get("prefill_reader", "split")
+                        or not backend_matches
                     ):
                         raise RuntimeError(
                             f"Prefill capture identity mismatch: {name}/{case_name}"
@@ -2286,6 +2326,8 @@ def profile_kernels(
                     if is_prefill
                     else {}
                 )
+                if is_prefill and INTEGRATION["version"] == "v0.5.22":
+                    summary_options["forbidden_launches"] = item["forbidden_launches"]
                 entry = {
                     "suite": suite,
                     "case": case_name,
@@ -2430,8 +2472,11 @@ def _run_command(
 
 def _benchmark_command(*options: str) -> list[str]:
     script = SGLANG_ROOT / "benchmark/remnant/microbench.py"
-    return [sys.executable, str(script),
-            *([] if MODEL_FAMILY == "glm53" else ["--native-library", str(NATIVE_LIBRARY)]), *options]
+    command = [sys.executable, str(script)]
+    if MODEL_FAMILY != "glm53":
+        flag = "--baseline-store-library" if INTEGRATION["version"] == "v0.5.22" else "--native-library"
+        command.extend((flag, str(BASELINE_STORE_LIBRARY)))
+    return [*command, *options]
 
 
 def _run_pytest(
@@ -2499,21 +2544,21 @@ def _verify_glm_image() -> None:
     manifest = json.loads(MANIFEST.read_text())
     if manifest.get("model_family") != "glm53" or manifest["source_identities"] != SOURCE_IDENTITIES or manifest["sources"] != _source_hashes():
         raise RuntimeError("GLM timing image source identity mismatch")
+    _verify_glm_compile_manifest(manifest.get("glm_compile"))
     for artifacts in (manifest["binaries"], manifest["glm_compile"]["cache_files"]):
         for path, expected in artifacts.items():
             if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
                 raise RuntimeError(f"GLM timing artifact changed: {path}")
-    _verify_glm_tilelang_producers(manifest["glm_compile"])
 
 
-def _verify_glm_tilelang_producers(compiled: dict) -> None:
-    """Require a cached TileLang producer for each supported Remnant geometry."""
-    producers = compiled.get("tilelang_producers", {})
-    if set(producers) != {str(count) for count in range(64, 449, 64)}:
-        raise RuntimeError("Incomplete CPU-compiled GLM TileLang producer variants")
-    sources = {digest for path, digest in compiled["cache_files"].items() if path.endswith("/device_kernel.cu")}
-    if not set(producers.values()) <= sources:
-        raise RuntimeError("GLM TileLang producer source missing from the compiled cache")
+def _verify_glm_compile_manifest(compiled: dict | None) -> None:
+    """Use the fork's artifact contract without importing the serving stack."""
+    root = SGLANG_SOURCE if modal.is_local() else SGLANG_ROOT
+    path = root / "python/sglang/benchmark/remnant/glm_artifacts.py"
+    spec = importlib.util.spec_from_file_location("remnant_glm_artifacts", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.validate_compile_manifest(compiled)
 
 
 def _qualify_full_glm_prefill(
@@ -2566,12 +2611,16 @@ def _qualify_full_glm_prefill(
 
 def _glm_prefill_variant(heads: int, tile_rows: int) -> dict:
     manifest = json.loads(MANIFEST.read_text())
-    variants = manifest["glm_compile"]["tilelang"]
+    compiled = manifest.get("glm_compile")
+    _verify_glm_compile_manifest(compiled)
+    variants = compiled["tilelang"]
     inner = {32: 66, 64: 17, 128: 9}[tile_rows]
     matches = [
         variant for variant in variants
-        if (variant["heads"], variant["inner"], variant["packed"], variant.get("block_i", 32))
-        == (heads, inner, True, tile_rows)
+        if (
+            variant["heads"], variant["inner"], variant["packed"],
+            variant["block_i"], variant.get("keep_count"),
+        ) == (heads, inner, True, tile_rows, 256)
     ]
     if len(matches) != 1 or not matches[0].get("cubin_sha256"):
         raise RuntimeError(f"Missing verified H{heads} Packed prefill artifact for tile {tile_rows}")
@@ -2632,9 +2681,11 @@ def _glm_timing_qualification(
     run_ids: str, *, allow_incomplete: bool = False, phase: str = "all"
 ) -> dict:
     qualification_run_ids(run_ids)
+    manifest = json.loads(MANIFEST.read_text())
+    _verify_glm_compile_manifest(manifest.get("glm_compile"))
     context = QualificationContext(
         results_root=RESULTS_ROOT,
-        manifest=json.loads(MANIFEST.read_text()),
+        manifest=manifest,
         runtime_hashes=_glm_benchmark_contract().runtime_hashes(
             SGLANG_ROOT / "python/sglang"
         ),

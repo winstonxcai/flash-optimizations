@@ -94,7 +94,7 @@ run_capture() {
   capture_server_pid=$!
   while true; do
     kill -0 "$capture_server_pid" 2>/dev/null || {
-      echo "Native capture server exited; inspect $root/server.log" >&2; exit 1;
+      echo "Capture server ($capture_mode) exited. Inspect $root/server.log" >&2; exit 1;
     }
     remaining=$(remaining_seconds "$stop_at")
     if curl --fail --silent --output /dev/null --max-time "$(( remaining < 3 ? remaining : 3 ))" \

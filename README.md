@@ -75,10 +75,10 @@ and a local 0731 checkpoint. On shared nodes, reserve four GPUs through GPUQ fir
 select unused GPU IDs and ports. The container does not automatically start a server.
 
 ```bash
-export REMNANT_INTEGRATION=v0.5.18      # v0.5.18 | v0.5.22; selects build and runtime
+export REMNANT_INTEGRATION=v0.5.22
 export MODEL_PATH=/absolute/path/to/DeepSeek-V4-Flash-0731
 export GPUS=0,1,2,3 PORT=30212 MASTER_PORT=29638
-export MODE=native                    # native | direct
+export MODE=baseline                   # baseline | remnant
 bash scripts/local/container.sh up      # builds the image if missing
 bash scripts/local/serve.sh "$MODE"
 curl -fsS --max-time 10 "http://127.0.0.1:$PORT/health"
@@ -101,17 +101,17 @@ for the distinction between request-concurrency benchmarks and fixed-active-user
 LongSWE replay. GPUQ is only needed on shared GPU servers.
 
 Latent-KV capture also uses this image, in an isolated short-lived container with
-capture-specific Native settings—not a separate image or the live serving process.
+capture-specific baseline settings. The capture uses its own serving process.
 See [capture setup](scripts/local/README.md#isolated-latent-kv-capture).
 
 ### Modal
 
 Select the intended Modal profile and check its budget first: CPU builds and GPU runs are billable.
-This model-free three-mode benchmark builds/preflights on CPU, then uses one H100:
+The v0.5.22 model-free benchmark prepares artifacts on CPU and uses one H100 for timing.
 
 ```bash
 modal setup
-modal run scripts/modal/kernels.py::benchmark_kernels --run-id "onboarding-$(date +%Y%m%d-%H%M%S)"
+REMNANT_INTEGRATION=v0.5.22 modal run scripts/modal/kernels.py::benchmark_kernels --run-id "onboarding-$(date +%Y%m%d-%H%M%S)"
 ```
 
 See [kernels.py](scripts/modal/kernels.py) for `validate_kernels`, `profile_kernels`
@@ -122,13 +122,13 @@ Full-model serving uses four H100s and the account's pinned 0731 model volume:
 modal run scripts/modal/serve.py::inspect_model_cache
 # Only if the checkpoint is absent:
 # modal run scripts/modal/serve.py::download_model
-modal run scripts/modal/serve.py::benchmark_serving --mode native
+REMNANT_INTEGRATION=v0.5.22 modal run scripts/modal/serve.py::benchmark_serving --mode baseline
 ```
 
 [serve.py](scripts/modal/serve.py) owns server startup, cleanup and the same local
 benchmark client. Defaults: 32k input, 2,048 output, C8; override with
-`--input-tokens`, `--output-tokens`, `--concurrency`. Use `--mode direct` for
-Packed. The default 60-minute work limit is not an ETA.
+`--input-tokens`, `--output-tokens`, `--concurrency`. Use `--mode remnant` for
+packed cache storage. The default 60-minute work limit is not an ETA.
 
 ## Make your first change
 

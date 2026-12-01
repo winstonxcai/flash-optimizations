@@ -11,7 +11,7 @@
 - Logical bytes per row are `count + 72` for V4, `count / 2 + 96` for V4.1
   and `count + 64` for GLM. Check page padding and owner sharing separately.
 - Match each model's producer dtype and arithmetic. DeepSeek V4's raw compressor
-  output and norm weights are FP32; GLM preserves its Native BF16 producer contract.
+  output and norm weights are FP32; GLM preserves its BF16 producer contract.
   Selection uses raw magnitudes, followed by
   masking, RMSNorm, the prescribed BF16 rounding, and FP8 packing. Historical
   BF16-input store screens are not evidence of exact FP32 production parity.
@@ -19,7 +19,7 @@
   partial lengths, invalid/padded entries, duplicate selections, RoPE, and the
   sink. Verify page geometry from source/configuration rather than old fixtures.
 - Kernel development currently targets H100/SM90. Do not build or run SM100
-  tests unless the user explicitly expands the scope. Keep stock Native code
+  tests unless the user explicitly expands the scope. Keep stock baseline code
   and unrelated SGLang sparse-attention kernels intact.
 
 Reuse existing fixtures, references, and runners instead of creating replacement
@@ -41,7 +41,7 @@ serving validation remain pending. Reorganized parent packaging has not been reb
 | Native/Adapter/Direct decode timing | `third_party/sglang-v0.5.18/benchmark/remnant/microbench.py` and its README |
 | Cached builds, validation, timing and kernel profiles | `scripts/modal/kernels.py` |
 
-- Direct reads Packed records inside FlashMLA. Adapter reconstructs Native
+- In the v0.5.18 benchmarks, Direct reads Packed records inside FlashMLA. Adapter reconstructs Native
   cache records before stock FlashMLA. Report their complete measured paths
   accurately, including combine/reconstruction where required by the protocol.
 - Use the approved experiment's explicit matrix and acceptance rules;
