@@ -1849,7 +1849,6 @@ def validate_kernels(
         record["coverage"] = {
             "validation": VALIDATION_TESTS,
             "sanitizer": SANITIZER_TESTS,
-            "sanitizer_case_names": sanitizer_case_names,
         }
         record["sanitizer"] = sanitizer
         record["sanitizer_scope"] = sanitizer_scope
