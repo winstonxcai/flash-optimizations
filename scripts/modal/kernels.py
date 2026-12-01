@@ -128,7 +128,8 @@ if MODEL_FAMILY == "glm53" and VALIDATION_SUITE != "v4":
 # and FP4 prefill used by graph tests. Independent reference kernels stay outside
 # this focused instrumentation; the default full qualification is unchanged.
 DEFAULT_PREFILL_READER = "" if INTEGRATION["version"] == "v0.5.22" else "split"
-FP4_KERNEL_PATTERN = "(store_fp4_kernel|attention_kernel)"
+FP4_KERNEL_SYMBOLS = ("store_fp4_kernel", "attention_kernel", "attention_combine_kernel")
+FP4_KERNEL_PATTERN = "(" + "|".join(FP4_KERNEL_SYMBOLS) + ")"
 
 
 REMOTE_REPO = Path("/opt/flash-optimizations")
@@ -286,17 +287,38 @@ if INTEGRATION["version"] == "v0.5.22":
     TEST_MODULES["shared_cache_format"] = "test/registered/unit/test_glm5_mla_cache_format.py"
     CPU_TESTS = (TEST_MODULES["cache_format"], TEST_MODULES["shared_cache_format"], "test/registered/unit/utils/test_nvtx_utils.py",
                  "test/registered/unit/observability/test_req_time_stats.py")
-    shared_cache_tests = tuple(
-        str(FLASHMLA_ROOT / "tests/test_flash_mla_remnant_decoding.py") + "::" + name
-        for name in ("test_shared_cache_packed_store_and_attention",
-                     "test_shared_cache_changing_input_replay_on_stream",
-                     "test_shared_cache_v41_post_rope_against_dense_reference")
+    flash_tests = FLASHMLA_ROOT / "tests"
+    decode_suite = str(flash_tests / "test_flash_mla_remnant_decoding.py")
+    attention_math = str(flash_tests / "test_remnant_attention_math.py")
+    cpu_attention_tests = (
+        str(flash_tests / "test_remnant_decode_bindings.py"),
+        str(flash_tests / "test_remnant_indices.py"),
+        attention_math + "::test_attention_cpu_contract",
     )
+    CPU_TESTS += cpu_attention_tests
+    attention_regressions = (
+        attention_math + "::test_shared_attention_bf16_probabilities",
+        attention_math + "::test_shared_attention_fp4_padding",
+    )
+    shared_cache_tests = tuple(
+        decode_suite + "::" + name
+        for name in (
+            "test_shared_cache_packed_store_and_attention",
+            "test_shared_cache_changing_input_replay_on_stream",
+            "test_shared_cache_v41_post_rope_against_dense_reference",
+            "test_shared_cache_fp4_nonfinite_group",
+            "test_shared_cache_c4_rejects_wrong_location_count",
+        )
+    ) + attention_regressions
     BENCHMARK_TESTS = ("benchmark/remnant/test_microbench.py",)
     VALIDATION_TESTS = tuple(TEST_MODULES[key] for key in (
         "cache_format", "shared_cache_format", "pool", "pack", "backend", "compressor_store", "fused_store",
-    )) + shared_cache_tests
-    SANITIZER_TESTS = (TEST_MODULES["fused_store"],) + shared_cache_tests
+    )) + (decode_suite,) + attention_regressions
+    SANITIZER_TESTS = (
+        TEST_MODULES["fused_store"],
+        decode_suite + "::test_fixed_width_c4_partial_indices_and_invalid_rows",
+        decode_suite + "::test_fixed_width_c4_misaligned_pages_and_planes",
+    ) + shared_cache_tests
 
 if MODEL_FAMILY == "glm53":
     VALIDATION_TESTS = (GLM_CPU_TEST, GLM_TEST)
@@ -963,10 +985,8 @@ import triton
 from triton.compiler import ASTSource
 from triton.backends.compiler import GPUTarget
 from sglang.kernels.ops.attention.dsv4.c2_decode_pool import _c2_decode_pool_kernel
-from sgl_kernel import flashmla_ops
-import torch
-for name in ("store_c4", "store_fp4", "attention"):
-    assert hasattr(torch.ops.flashmla_remnant, name), name
+from sgl_kernel.flash_mla import verify_remnant_kernels
+verify_remnant_kernels()
 # The actual C2 decode producer keeps FP32 key/score halves in an interleaved
 # request ring. Compile its exercised ABI before model-free H100 integration.
 src=ASTSource(_c2_decode_pool_kernel, signature={'kv_ptr':'*fp32','score_ptr':'*fp32','pos_ptr':'*i64','raw_out_loc_ptr':'*i64','out_loc_ptr':'*i64','req_ptr':'*i64','state_kv_ptr':'*fp32','state_score_ptr':'*fp32','pooled_ptr':'*fp32','group_pos_ptr':'*i64','slots_ptr':'*i64','pad_row':'i32'}, constexprs={'RING_SIZE':2,'STATE_KV_STRIDE':1024,'STATE_SCORE_STRIDE':1024,'D':512,'BLOCK_D':512})
@@ -1039,7 +1059,7 @@ print('FP4 CPU SM90 precompilation passed')
             ["cuobjdump", "--dump-elf-symbols", str(flashmla)],
             build / "fp4-symbols.log", deadline,
         )
-        required = ("store_fp4_kernel", "attention_kernel")
+        required = FP4_KERNEL_SYMBOLS
         if any(name not in symbols for name in required):
             raise RuntimeError("FP4 focused filter lacks compiled FlashMLA symbols")
         fp4_scope_symbols = {

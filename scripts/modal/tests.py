@@ -1102,19 +1102,33 @@ class LauncherTests(unittest.TestCase):
 
     def test_cpu_and_sanitizer_selection_use_names_not_list_positions(self):
         if kernels.INTEGRATION["version"] == "v0.5.22":
+            flash_tests = kernels.FLASHMLA_ROOT / "tests"
+            decoder = str(flash_tests / "test_flash_mla_remnant_decoding.py")
+            math = str(flash_tests / "test_remnant_attention_math.py")
             self.assertEqual(kernels.CPU_TESTS, (
                 "test/registered/unit/test_dsv4_c4_cache_format.py",
                 "test/registered/unit/test_glm5_mla_cache_format.py",
                 "test/registered/unit/utils/test_nvtx_utils.py",
                 "test/registered/unit/observability/test_req_time_stats.py",
+                str(flash_tests / "test_remnant_decode_bindings.py"),
+                str(flash_tests / "test_remnant_indices.py"),
+                math + "::test_attention_cpu_contract",
             ))
             self.assertIn(kernels.TEST_MODULES["fused_store"], kernels.SANITIZER_TESTS)
-            targets = [path.split("::", 1)[1] for path in kernels.SANITIZER_TESTS if "::test_shared_cache" in path]
-            self.assertEqual(set(targets), {"test_shared_cache_packed_store_and_attention",
-                                           "test_shared_cache_changing_input_replay_on_stream",
-                                           "test_shared_cache_v41_post_rope_against_dense_reference"})
-            tree = ast.parse((kernels.FLASHMLA_SOURCE / "tests/test_flash_mla_remnant_decoding.py").read_text())
-            self.assertTrue(set(targets) <= {getattr(node, "name", "") for node in tree.body})
+            self.assertIn(decoder, kernels.VALIDATION_TESTS)
+            expected = {
+                decoder: {"test_shared_cache_packed_store_and_attention", "test_shared_cache_changing_input_replay_on_stream",
+                          "test_shared_cache_v41_post_rope_against_dense_reference", "test_shared_cache_fp4_nonfinite_group",
+                          "test_shared_cache_c4_rejects_wrong_location_count", "test_fixed_width_c4_partial_indices_and_invalid_rows",
+                          "test_fixed_width_c4_misaligned_pages_and_planes"},
+                math: {"test_shared_attention_bf16_probabilities", "test_shared_attention_fp4_padding"},
+            }
+            for module, names in expected.items():
+                observed = {selector.split("::", 1)[1] for selector in kernels.SANITIZER_TESTS if selector.startswith(module + "::")}
+                self.assertEqual(observed, names)
+                source = kernels.FLASHMLA_SOURCE / "tests" / Path(module).name
+                tree = ast.parse(source.read_text())
+                self.assertTrue(names <= {getattr(node, "name", "") for node in tree.body})
             return
         extra_cpu = ()
         self.assertEqual(
@@ -3443,7 +3457,7 @@ class SharedModelContractsTests(unittest.TestCase):
         for tool, trace in (("memcheck", False), ("synccheck", False), ("racecheck", False), ("racecheck", True)):
             prefix = kernels._fp4_sanitizer_prefix(tool, trace=trace)
             pattern = prefix[prefix.index("--kernel-name")+1].removeprefix("regex=")
-            for name in ("store_fp4_kernel", "attention_kernel"):
+            for name in ("store_fp4_kernel", "attention_kernel", "attention_combine_kernel"):
                 self.assertIsNotNone(re.search(pattern, name))
             self.assertIsNone(re.search(pattern, "reference_softmax_kernel"))
         with self.assertRaises(RuntimeError):

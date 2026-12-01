@@ -48,7 +48,7 @@ RUN set -eux; \
     cp "$build_root"/flashmla_ops*.so "$package_dir"/; \
     cp /sgl-workspace/sglang-remnant/python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py "$package_dir"/flash_mla.py; \
     test -n "$(find "$package_dir" -maxdepth 1 -type f -name 'flashmla_ops*.so' -print -quit)"; \
-    python3 -c 'import torch; from sgl_kernel import flashmla_ops; from sgl_kernel.flash_mla import remnant_attention, remnant_store_c4, remnant_store_fp4; assert all(hasattr(torch.ops.flashmla_remnant, name) for name in ("store_c4", "store_fp4", "attention"))'; \
+    python3 -c 'from sgl_kernel.flash_mla import verify_remnant_kernels; verify_remnant_kernels()'; \
     rm -rf "$build_root"
 
 # The vendor tag bundles CUDA-Python 13.4, whose loader requests CUDA 13.4.1

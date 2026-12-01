@@ -17,8 +17,8 @@ Folder suffixes identify the SGLang integration pair, not a FlashMLA release.
 |---|---|---|---|
 | `sglang-v0.5.18/` | `71de97b264b04dcd514cf904003028aefe9775c8` | `remnant/v0.5.18` | `6687a7c` |
 | `flashmla-v0.5.18/` | `05e26647fe840b8baedae486c2d86d5ce4efeb7c` | `remnant/flashmla-v0518` | `97f3faa` |
-| `sglang-v0.5.22/` | `baa9befa381511cd4d56f83980951e5a45fffc6d` (peeled release commit) | `feat/shared/remnant-cache` | `bf0f4e01181e` |
-| `flashmla-v0.5.22/` | `3620b63fc4ebe33950c50e1b7701b6607f44150e` (selected by SGLang v0.5.22) | `feat/shared/remnant-cache` | `f5bdb381ef89` |
+| `sglang-v0.5.22/` | `baa9befa381511cd4d56f83980951e5a45fffc6d` (peeled release commit) | `feat/shared/remnant-cache` | `e8d248a2037c` |
+| `flashmla-v0.5.22/` | `3620b63fc4ebe33950c50e1b7701b6607f44150e` (selected by SGLang v0.5.22) | `feat/shared/remnant-cache` | `6da3a5781203` |
 
 Both FlashMLA checkouts pin CUTLASS `147f5673d0c1c3dcf66f78d677fd647e4a020219`.
 The default remains v0.5.18; `REMNANT_INTEGRATION=v0.5.22` selects the other pair.
@@ -83,6 +83,25 @@ New benchmark and qualification records use `baseline` and `remnant`. The GLM
 TileLang build manifest enumerates all seven producer widths and all 112
 production Remnant attention partials. The upstream GLM control records its
 source separately. Earlier records retain their original protocol and labels.
+
+On SM90, packed attention rounds the unnormalized probability operand to BF16
+before multiplying by cache values and keeps the denominator in FP32. Short
+decode batches can partition long histories across SMs. Each partition writes
+one FP32 numerator, maximum and sum for the combine kernel. The partition
+workspace is bounded by the device SM count. DeepSeek benchmark protocol v3
+distinguishes these kernels from measurements of the earlier implementation.
+
+The SGLang binary owns `sgl_kernel::remnant_*` and the standalone binary owns
+`flash_mla::remnant_*`. FlashMLA defines the schemas and Meta handling in
+`csrc/api/remnant.cpp`. Use `sgl_kernel.flash_mla.verify_remnant_kernels()`
+to check the serving dispatch registrations after a build.
+
+Run the FlashMLA CPU regressions from `third_party/flashmla-v0.5.22` with
+
+```bash
+python -m pytest -q tests/test_remnant_decode_bindings.py tests/test_remnant_indices.py \
+    tests/test_remnant_attention_math.py::test_attention_cpu_contract tests/test_remnant_dispatch.py
+```
 
 The rollback is parent `e94e006c` and its recorded fork pins. From the SGLang
 checkout run `python -m pytest -q test/registered/unit/test_glm5_mla_cache_format.py`.

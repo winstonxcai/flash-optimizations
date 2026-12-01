@@ -13,6 +13,17 @@ records rather than this milestone log.
 
 ## Unreleased
 
+- The FlashMLA review follow-up to parent `1b9b90e9` pins SGLang
+  `e8d248a2037c` and FlashMLA `6da3a5781203`. The shared DeepSeek kernel uses
+  tiled BF16 probability operands and bounded split-K. Fixed-width C4 validates
+  partial tiles, cache slots and RoPE positions for both reads and softmax.
+  FP4 padding, nonfinite packing, C4 destination counts, the bitmap reference,
+  and both public decode test adapters have regression coverage. Each extension
+  owns its dispatch namespace and supports symbolic attention outputs.
+  CPU validation passed 8 FlashMLA checks, 131 startup checks in 2.25 seconds
+  and 163 benchmark checks. SM90 compilation, device parity, graph replay,
+  sanitizers and serving latency remain unverified. Rollback is `e94e006c`.
+
 - This follow-up to parent `f536708a` pins SGLang `bf0f4e01181e` and
   FlashMLA `f5bdb381ef89`. Fix GLM text-only startup, DeepSeek tensor-parallel
   head dispatch, merged YAML owner validation, cutoff ties, and causal
