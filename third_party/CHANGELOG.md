@@ -13,6 +13,19 @@ records rather than this milestone log.
 
 ## Unreleased
 
+- Parent `5f9b370c` pins SGLang `c2ae8f243d95` and FlashMLA
+  `a65824ed70aa` on `feat/shared/remnant-cache`. DeepSeek V4, V4.1 and
+  GLM-5.3-Flash share `--kv-cache-format baseline|remnant` and two keep-count
+  options. Baseline follows stock dispatch. Remnant uses per-owner geometry,
+  FlashMLA on DeepSeek and TileLang on GLM. HiCache is available in baseline.
+  The CPU contract gate passed 108 tests in 3.00 seconds and the benchmark
+  contracts passed 127 CPU tests. The parent launcher and preflight suite
+  passed all 175 tests under each integration profile. TileLang parsed the
+  producer and attention variants for all seven widths on CPU. GPU builds,
+  numerical parity, sanitizer runs and full-model serving were skipped.
+  Parent `e94e006c` with SGLang `6ba5517ea595` and FlashMLA `858bb1ccac6f`
+  is the rollback point.
+
 - Upstream decode integration of parent tips `d186b9e` and `fb1a708` uses
   SGLang `6ba5517ea595` and FlashMLA `858bb1ccac6f`. Both benchmark protocols
   retain their own Native controls and receipt identities. V4.1 replay uses
