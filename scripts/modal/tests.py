@@ -1256,7 +1256,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(env["SERVING_MODE"], serve.SERVING_MODES[0])
             self.assertEqual(env["RESULTS_HOST"], str(result))
             self.assertEqual(client.call_args.args[0][-5:],
-                             ["native", env["PORT"], "32768", "2048", "8"])
+                             [serve.SERVING_MODES[0], env["PORT"], "32768", "2048", "8"])
             self.assertGreater(client.call_args.kwargs["timeout"], 0)
             self.assertLessEqual(client.call_args.kwargs["timeout"], 60)
             self.assertTrue(client.call_args.kwargs["check"])
@@ -3229,7 +3229,7 @@ class FP4PreflightTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "bad receipt"):
                 kernels._dispatch_benchmark(
-                    "run", 256, "", "v41-fp4-decode", "split", "bad"
+                    "run", 256, "", "v41-fp4-decode", kernels.DEFAULT_PREFILL_READER, "bad"
                 )
             gpu.assert_not_called()
 
@@ -3245,7 +3245,7 @@ class FP4PreflightTests(unittest.TestCase):
             ) as gpu,
         ):
             actual = kernels._dispatch_benchmark(
-                "run", 256, "", "v41-fp4-decode", "split", "clean"
+                "run", 256, "", "v41-fp4-decode", kernels.DEFAULT_PREFILL_READER, "clean"
             )
             self.assertEqual(actual, "result")
             cpu.assert_called_once_with("run", "clean")
