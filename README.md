@@ -55,7 +55,7 @@ git lfs install --local
 git submodule update --init --recursive --checkout
 python3 scripts/sources.py .
 python -m pip install modal
-python -m unittest scripts.modal.tests
+python -m unittest scripts.modal.tests scripts.modal.test_serve scripts.modal.test_serving_runtime
 ```
 
 The checkout command is for a clean clone and may detach fork HEADs. Preserve any
@@ -116,19 +116,55 @@ REMNANT_INTEGRATION=v0.5.22 modal run scripts/modal/kernels.py::benchmark_kernel
 
 See [kernels.py](scripts/modal/kernels.py) for `validate_kernels`, `profile_kernels`
 and artifact downloads. These model-free checks do not establish serving TPOT.
-Full-model serving uses four H100s and the account's pinned 0731 model volume:
+
+For full-model work, run the parent CLI from the repository root. Help runs
+locally, including when Modal is unconfigured.
 
 ```bash
-modal run scripts/modal/serve.py::inspect_model_cache
-# Only if the checkpoint is absent:
-# modal run scripts/modal/serve.py::download_model
-REMNANT_INTEGRATION=v0.5.22 modal run scripts/modal/serve.py::benchmark_serving --mode baseline
+python -m scripts.modal.serve --help
+python -m scripts.modal.serve serve_model --help
 ```
 
-[serve.py](scripts/modal/serve.py) owns server startup, cleanup and the same local
-benchmark client. Defaults: 32k input, 2,048 output, C8; override with
-`--input-tokens`, `--output-tokens`, `--concurrency`. Use `--mode remnant` for
-packed cache storage. The default 60-minute work limit is not an ETA.
+Each command accepts `--model dsv4|dsv41|glm53`. The CLI defaults to `dsv4`
+and v0.5.22. Use `--integration` or `REMNANT_INTEGRATION` to select a fork
+pair. v0.5.18 supports DeepSeek V4. Serving and evaluation default to the
+selected integration’s baseline. On v0.5.22 use `--cache-format remnant` to
+select packed storage.
+
+| Model | Checkpoint | Server allocation |
+|---|---|---|
+| `dsv4` | DeepSeek V4 Flash 0731 | 4 × H100, TP4 |
+| `dsv41` | DeepSeek V4.1 Flash 1017 | 4 × H200, TP4/EP4 |
+| `glm53` | GLM 5.3 Flash | 8 × H100, TP8/EP8, text only |
+
+The following commands launch billable work and require a separately authorized
+budget. Download a pinned checkpoint once, then reuse its model volume.
+
+```bash
+python -m scripts.modal.serve download_model --model dsv41
+python -m scripts.modal.serve serve_model --model dsv41 --timeout-minutes 45 \
+  --sglang-args='--context-length 131072 --max-running-requests 32'
+python -m scripts.modal.serve longbenchv2 --model glm53 --cache-format baseline
+python -m scripts.modal.serve longswe_replay --model dsv4 --cache-format remnant
+```
+
+`serve_model` prints an OpenAI-compatible HTTPS base URL, served model name and
+temporary bearer key when SGLang is ready. The timeout includes startup. Tuning
+flags append to the [shared SGLang defaults](scripts/local/run-server.sh).
+The launcher owns the checkpoint, endpoint and parallel topology. DeepSeek V4.1
+and GLM Remnant require a matching CPU-prepared `REMNANT_COMPILED_IMAGE`.
+
+Both evaluations start a private server and write logs and artifacts to
+`remnant-stage2a-results`. LongBench v2 uses the official `longbench2` task
+and needs access to its Hugging Face dataset. LongSWE uses the prepared
+`lswb-replay` volume or converts `longswebench.jsonl.gz` at its root. It derives
+two concurrency levels from cache capacity. Pass `--c-low` and `--c-high` to
+reuse the same levels for a paired comparison.
+
+The random-text benchmark, pinned checkpoint inspection and functional smoke
+checks remain in [serving qualification](scripts/modal/serving_qualification.py).
+For example, `modal run scripts/modal/serving_qualification.py::inspect_model_cache`
+checks the selected volume on a CPU worker.
 
 ## Make your first change
 

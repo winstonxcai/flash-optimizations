@@ -256,7 +256,7 @@ class SourcePreflightTests(unittest.TestCase):
         )
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertIn("stopped native", stopped.stdout)
-        for module in ("kernels", "serve"):
+        for module in ("kernels", "serving_qualification"):
             # Execute only the existing launcher's host preamble. Reaching App
             # construction is a failure: bad sources must not reach image setup.
             code = f"""
@@ -1101,17 +1101,17 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(receipt["integration"], kernels.INTEGRATION["version"])
 
     def test_serving_checks_loaded_remnant_dispatch(self):
-        from scripts.modal import serve
+        from scripts.modal.serving_images import kernel_extensions_ready
 
         verify = MagicMock()
         bindings = SimpleNamespace(verify_remnant_kernels=verify)
         modules = {"sgl_kernel": SimpleNamespace(flash_mla=bindings), "sgl_kernel.flash_mla": bindings}
-        with patch.dict(serve.INTEGRATION, version="v0.5.22"), patch.dict(sys.modules, modules):
-            self.assertTrue(serve._kernel_extensions_ready())
+        with patch.dict(sys.modules, modules):
+            self.assertTrue(kernel_extensions_ready("v0.5.22"))
             verify.assert_called_once_with()
             verify.side_effect = RuntimeError("sgl_kernel::remnant_attention is missing its CUDA kernel")
             with self.assertRaisesRegex(RuntimeError, "remnant_attention"):
-                serve._kernel_extensions_ready()
+                kernel_extensions_ready("v0.5.22")
 
     def test_cpu_and_sanitizer_selection_use_names_not_list_positions(self):
         if kernels.INTEGRATION["version"] == "v0.5.22":
@@ -1222,26 +1222,29 @@ class LauncherTests(unittest.TestCase):
                     kernels._check_profiler_tools(self.root)
 
     def test_cached_serving_image_rejects_mismatched_sources(self):
-        from scripts.modal import serve
+        from scripts.sources import compiled_source_digest, verify_compiled_image_sources
+
+        version = kernels.INTEGRATION["version"]
+        roots = [str(self.root)]
 
         with (
             patch("scripts.sources.compiled_source_digest", return_value="matching"),
-            patch.dict(os.environ, {"REMNANT_BUILT_INTEGRATION": serve.INTEGRATION["version"]}),
+            patch.dict(os.environ, {"REMNANT_BUILT_INTEGRATION": version}),
         ):
-            serve._verify_compiled_sources("matching")
+            verify_compiled_image_sources("matching", roots, version)
             with self.assertRaisesRegex(RuntimeError, "Compiled source changed"):
-                serve._verify_compiled_sources("different")
-            wrong = "v0.5.18" if serve.INTEGRATION["version"] == "v0.5.22" else "v0.5.22"
+                verify_compiled_image_sources("different", roots, version)
+            wrong = "v0.5.18" if version == "v0.5.22" else "v0.5.22"
             with patch.dict(os.environ, {"REMNANT_BUILT_INTEGRATION": wrong}):
                 with self.assertRaisesRegex(RuntimeError, "different integration"):
-                    serve._verify_compiled_sources("matching")
+                    verify_compiled_image_sources("matching", roots, version)
         source = self.root / "source"
         source.mkdir()
         kernel = source / "kernel.cu"
         kernel.write_text("original")
-        before = serve._compiled_source_digest([source])
+        before = compiled_source_digest([source])
         kernel.write_text("changed")
-        self.assertNotEqual(before, serve._compiled_source_digest([source]))
+        self.assertNotEqual(before, compiled_source_digest([source]))
 
     def test_image_source_hash_ignores_git_pointers_but_not_code(self):
         roots = [self.root / name for name in ("sglang", "flashmla")]
@@ -1261,10 +1264,10 @@ class LauncherTests(unittest.TestCase):
             self.assertNotEqual(kernels._source_hashes()["flashmla"], before["flashmla"])
 
     def test_serving_missing_extensions_never_compiles_on_gpu(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         with (
-            patch.object(serve, "_kernel_extensions_ready", return_value=False),
+            patch.object(serve, "kernel_extensions_ready", return_value=False),
             patch.object(serve.subprocess, "run") as process,
         ):
             with self.assertRaisesRegex(RuntimeError, "GPU compilation is disabled"):
@@ -1272,13 +1275,13 @@ class LauncherTests(unittest.TestCase):
             process.assert_not_called()
 
     def test_serving_wrapper_owns_boot_and_calls_client_with_remaining_budget(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         with (
-            patch.object(serve, "_kernel_extensions_ready", return_value=True),
+            patch.object(serve, "kernel_extensions_ready", return_value=True),
             patch.object(serve, "RESULTS_ROOT", self.root),
             patch.object(serve, "REMOTE_REPO", kernels.REPO_ROOT),
-            patch.object(serve, "_running_serving_server", return_value=nullcontext()) as boot,
+            patch.object(serve, "running_server", return_value=nullcontext()) as boot,
             patch.object(serve.subprocess, "run") as client,
             patch.object(serve.results_volume, "commit") as commit,
         ):
@@ -1298,9 +1301,9 @@ class LauncherTests(unittest.TestCase):
             commit.assert_called_once()
 
     def test_serving_server_is_stopped_on_client_error_and_startup_failure(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_runtime as serve
 
-        env = {"SERVING_MODE": "native", "PORT": "30211"}
+        env = {"SERVING_MODE": "native", "PORT": "30211", "MODEL_PATH": "/models/mock"}
         for state, deadline, error in ((None, float("inf"), RuntimeError),
                                        (1, float("inf"), RuntimeError),
                                        (None, 0, TimeoutError)):
@@ -1309,31 +1312,31 @@ class LauncherTests(unittest.TestCase):
                 patch.object(serve.socket, "socket"),
                 patch.object(serve.subprocess, "Popen") as launch,
                 patch.object(serve.urllib.request, "urlopen") as health,
-                patch.object(serve, "_stop_serving_server") as stop,
+                patch.object(serve, "stop_process_group") as stop,
             ):
                 process = launch.return_value
                 process.poll.return_value = state
                 health.return_value.__enter__.return_value.status = 200
                 with self.assertRaises(error):
-                    with serve._running_serving_server(env, self.root / "server.log", deadline):
+                    with serve.running_server(env, self.root / "server.log", deadline, repo=self.root):
                         raise RuntimeError("client failed")
                 self.assertTrue(launch.call_args.kwargs["start_new_session"])
                 stop.assert_called_once_with(process)
 
     def test_serving_cleanup_ignores_zombies_and_other_process_groups(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_runtime as serve
 
         process = MagicMock(pid=12345)
         with (
             patch.object(serve.os, "killpg") as kill,
             patch.object(serve.subprocess, "check_output", return_value="12345 Z\n99999 S\n"),
         ):
-            serve._stop_serving_server(process)
+            serve.stop_process_group(process)
             kill.assert_called_once_with(12345, serve.signal.SIGTERM)
             process.wait.assert_called_once_with(timeout=1)
 
     def test_serving_cleanup_escalates_and_does_not_hide_failure(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_runtime as serve
 
         process = MagicMock(pid=12345)
         with (
@@ -1341,7 +1344,7 @@ class LauncherTests(unittest.TestCase):
             patch.object(serve.time, "monotonic", side_effect=[0, 11, 20, 21]),
             patch.object(serve.subprocess, "check_output", return_value="12345 Z\n"),
         ):
-            serve._stop_serving_server(process)
+            serve.stop_process_group(process)
             self.assertEqual(kill.call_args_list,
                              [call(12345, serve.signal.SIGTERM), call(12345, serve.signal.SIGKILL)])
         with (
@@ -1349,13 +1352,16 @@ class LauncherTests(unittest.TestCase):
             patch.object(serve.time, "monotonic", side_effect=[0, 11, 20, 26]),
         ):
             with self.assertRaisesRegex(RuntimeError, "survived SIGKILL"):
-                serve._stop_serving_server(process)
+                serve.stop_process_group(process)
         with patch.object(serve.os, "killpg", side_effect=PermissionError("denied")):
             with self.assertRaises(PermissionError):
-                serve._stop_serving_server(process)
+                serve.stop_process_group(process)
 
     def test_model_cache_requires_nonempty_pinned_receipts(self):
-        from scripts.modal import serve
+        import hashlib
+        from dataclasses import replace
+
+        from scripts.modal import serving_qualification as serve
 
         model = self.root / "model"
         receipts = model / ".cache/huggingface/download"
@@ -1370,7 +1376,11 @@ class LauncherTests(unittest.TestCase):
                 (model / name).write_bytes(b"shard")
             (receipts / (name + ".metadata")).write_text(serve.MODEL_REVISION + "\netag\n0\n")
         receipt = receipts / (names[0] + ".metadata")
-        with patch.object(serve, "MODEL_DIR", model):
+        profile = replace(
+            serve.MODEL_PROFILE,
+            config_sha256=hashlib.sha256((model / "config.json").read_bytes()).hexdigest(),
+        )
+        with patch.object(serve, "MODEL_DIR", model), patch.object(serve, "MODEL_PROFILE", profile):
             with patch("builtins.print"):
                 result = serve.inspect_model_cache.local()
             self.assertEqual(result["shards"], 48)
@@ -1381,9 +1391,14 @@ class LauncherTests(unittest.TestCase):
                     RuntimeError, "missing or unpinned checkpoint file: " + names[0]
                 ):
                     serve.inspect_model_cache.local()
+            receipt.write_text(profile.revision + "\netag\n0\n")
+            with (model / "config.json").open("a") as stream:
+                stream.write("\n")
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint config digest mismatch"):
+                serve.inspect_model_cache.local()
 
     def test_glm_serving_chat_requires_generated_content(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         body = {
             "model": "glm53-flash",
@@ -1404,12 +1419,12 @@ class LauncherTests(unittest.TestCase):
             with patch.object(serve.urllib.request, "urlopen", return_value=response) as send:
                 deadline = serve.time.monotonic() + 10
                 if succeeds:
-                    result = serve._glm_chat_request("30211", deadline)
+                    result = serve._smoke_chat_request("30211", deadline, "glm53")
                     self.assertEqual(result["response"], body)
                     self.assertEqual(send.call_args.args[0].get_method(), "POST")
                 else:
                     with self.assertRaisesRegex(RuntimeError, "Invalid GLM chat completion"):
-                        serve._glm_chat_request("30211", deadline)
+                        serve._smoke_chat_request("30211", deadline, "glm53")
 
     def test_public_commands_import_without_launching_jobs(self):
         code = """
@@ -1420,7 +1435,7 @@ with patch.object(modal.Image, 'pip_install', autospec=True, side_effect=modal.I
      patch.object(modal.Function, 'remote', side_effect=AssertionError('launch')), \\
      patch.object(modal.Function, 'spawn', side_effect=AssertionError('launch')), \\
      patch.object(modal.Image, 'from_dockerfile', wraps=modal.Image.from_dockerfile) as recipe:
-    from scripts.modal import serve, kernels
+    from scripts.modal import kernels, serving_qualification as serve
     expected = 'Dockerfile.' + serve.INTEGRATION['version']
     assert Path(recipe.call_args.args[0]).name == expected
     assert recipe.call_args.kwargs['build_args']['REMNANT_INTEGRATION'] == serve.INTEGRATION['version']
@@ -1441,7 +1456,8 @@ with patch.object(modal.Image, 'pip_install', autospec=True, side_effect=modal.I
                 )
 
     def test_launchers_import_independently(self):
-        for module, other in (("serve", "kernels"), ("kernels", "serve")):
+        for module, other in (("serve", "kernels"), ("kernels", "serve"),
+                              ("serving_qualification", "kernels"), ("kernels", "serving_qualification")):
             code = f"import sys; from scripts.modal import {module}; assert 'scripts.modal.{other}' not in sys.modules"
             subprocess.run(
                 [sys.executable, "-c", code],
@@ -3498,7 +3514,7 @@ class SharedModelContractsTests(unittest.TestCase):
             )
 
     def test_parallel_smoke_validates_before_scheduling(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         for family, mode in (
             ("dsv4", "native"),
@@ -3516,7 +3532,7 @@ class SharedModelContractsTests(unittest.TestCase):
                 worker.assert_not_called()
 
     def test_v41_resolved_smoke_settings_require_backend_and_tuning(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         settings = dict(
             kv_cache_format="remnant",
@@ -3561,7 +3577,7 @@ class SharedModelContractsTests(unittest.TestCase):
     def test_single_mode_smoke_owns_only_requested_mode_and_result_directory(self):
         from contextlib import contextmanager
 
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         with tempfile.TemporaryDirectory() as tmp:
             for family in ("glm53", "dsv41"):
@@ -3569,7 +3585,7 @@ class SharedModelContractsTests(unittest.TestCase):
                     exited = []
 
                     @contextmanager
-                    def boot(environment, log, deadline):
+                    def boot(environment, log, deadline, *, repo):
                         self.assertEqual(
                             float(environment["MEM_FRAC"]),
                             {"glm53": 0.86, "dsv41": 0.90}[family],
@@ -3604,7 +3620,7 @@ class SharedModelContractsTests(unittest.TestCase):
                             return_value="NVIDIA H200\n" * 4,
                         ),
                         patch.object(
-                            serve, "_running_serving_server", side_effect=boot
+                            serve, "running_server", side_effect=boot
                         ),
                         patch.object(serve, "_smoke_settings", return_value={}),
                         patch.object(serve, "_smoke_chat_request", return_value={}),
@@ -3684,7 +3700,7 @@ class SharedModelContractsTests(unittest.TestCase):
                 verify_sanitizer_artifacts(root, "memcheck", state)
 
     def test_glm_smoke_requires_all_rank_progress_and_resolved_mode(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_qualification as serve
 
         rows = [
             f"[2026-11-04 13:53:46 TP{rank} EP{rank}] {marker}"
@@ -3713,8 +3729,8 @@ class SharedModelContractsTests(unittest.TestCase):
         response = io.BytesIO(json.dumps(settings).encode())
         with patch.object(serve.urllib.request, "urlopen", return_value=response):
             self.assertEqual(
-                serve._glm_smoke_settings(
-                    "30211", "remnant", serve.time.monotonic() + 10
+                serve._smoke_settings(
+                    "30211", "remnant", serve.time.monotonic() + 10, "glm53"
                 ),
                 settings,
             )
@@ -3723,7 +3739,7 @@ class SharedModelContractsTests(unittest.TestCase):
             patch.object(serve.urllib.request, "urlopen", return_value=response),
             self.assertRaisesRegex(RuntimeError, "kv_cache_format"),
         ):
-            serve._glm_smoke_settings("30211", "baseline", serve.time.monotonic() + 10)
+            serve._smoke_settings("30211", "baseline", serve.time.monotonic() + 10, "glm53")
 
     def test_ambiguous_sanitizers_fail_before_run_context(self):
         function = inspect.unwrap(kernels.validate_kernels.get_raw_f())
@@ -4311,107 +4327,145 @@ class LswbReplayPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "minimum 8"):
             plan.plan_concurrency(sessions, 5000, 48, ticks=5)
 
-    def test_server_info_must_describe_the_requested_arm(self):
-        from scripts.modal import serve
+    @staticmethod
+    def _env(mode="baseline"):
+        return {**os.environ, "TP": "4", "EP": "4", "SERVING_MODE": mode, "MODEL_FAMILY": "dsv41",
+                "MODEL_NAME": "deepseek-v4-1-flash", "MODEL_PATH": "/models/pinned-checkpoint",
+                "REMNANT_INTEGRATION": "v0.5.22", "SERVER_SEED": "20260919", "PORT": "30211",
+                "MAX_RUN": "48", "MEM_FRAC": "0.92"}
 
-        good = {
-            "tp_size": 4, "ep_size": 4, "kv_cache_format": "baseline", "random_seed": serve.LSWB_SEED,
-            "max_running_requests": serve.LSWB_MAX_RUN, "mem_fraction_static": 0.92,
-            "cuda_graph_config": {"decode": {"bs": [1, 48, 136]}},
-        }
-        serve._check_server_info(good, "baseline")
-        for key, value in (("kv_cache_format", "direct"), ("tp_size", 8),
+    @staticmethod
+    def _info(mode="baseline", pool=5_000_000):
+        return {"tp_size": 4, "ep_size": 4, "kv_cache_format": mode, "random_seed": 20260919,
+                "served_model_name": "deepseek-v4-1-flash", "max_running_requests": 48,
+                "mem_fraction_static": 0.92, "cuda_graph_config": {"decode": {"backend": "full", "bs": [1, 48]}},
+                "max_total_num_tokens": pool}
+
+    def test_server_info_must_describe_the_requested_arm(self):
+        from scripts.modal import serving_evals as ev
+
+        good, env = self._info(), self._env()
+        ev._check_server_info(good, env)
+        for key, value in (("kv_cache_format", "direct"), ("tp_size", 8), ("served_model_name", "wrong"),
                            ("random_seed", 1), ("max_running_requests", 256), ("ep_size", 1)):
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, key):
-                serve._check_server_info({**good, key: value}, "baseline")
+                ev._check_server_info({**good, key: value}, env)
         with self.assertRaisesRegex(RuntimeError, "decode graphs"):
-            serve._check_server_info({**good, "cuda_graph_config": {"decode": {"bs": [1, 8]}}}, "baseline")
+            ev._check_server_info({**good, "cuda_graph_config": {"decode": {"backend": "full", "bs": [8]}}}, env)
+        ev._check_server_info({**good, "dsv4_c4_cache_format": "remnant", "dsv4_c4_cache_implementation": "kernel"},
+                              {**env, "REMNANT_INTEGRATION": "v0.5.18", "SERVING_MODE": "direct"})
 
     def test_replay_stall_detection(self):
-        from scripts.modal import serve
+        from scripts.modal import serving_evals as ev
 
         responses = self.root / "responses.jsonl"
-        self.assertIsNone(serve._replay_stalled(responses, 299))
-        self.assertIn("first 300 s", serve._replay_stalled(responses, 301))
-        rows = [{"valid": index >= 3} for index in range(60)]  # 3/60 = 5% fails: allowed.
+        self.assertIsNone(ev._replay_stalled(responses, 299))
+        self.assertIn("first 300 s", ev._replay_stalled(responses, 301))
+        rows = [{"valid": index >= 3} for index in range(60)]
+        responses.write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"valid":')
+        self.assertIsNone(ev._replay_stalled(responses, 600))
+        rows[3]["valid"] = False
         responses.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        self.assertIsNone(serve._replay_stalled(responses, 600))
-        rows[3]["valid"] = False  # 4/60 > 5%.
-        responses.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        self.assertIn("4/60", serve._replay_stalled(responses, 600))
+        self.assertIn("4/60", ev._replay_stalled(responses, 600))
 
-    def test_lswb_arguments_are_validated_before_any_allocation(self):
-        from scripts.modal import serve
+    def test_invalid_long_swe_options(self):
+        from scripts.modal.serving_evals import validate_replay_options
 
-        with patch.object(serve, "_check_devices") as devices:
-            with patch.object(serve, "MODEL_FAMILY", "dsv4"), self.assertRaisesRegex(ValueError, "REMNANT_MODEL"):
-                serve.benchmark_lswb.local("baseline")
-            with patch.object(serve, "MODEL_FAMILY", "dsv41"):
-                with self.assertRaisesRegex(ValueError, "mode must be"):
-                    serve.benchmark_lswb.local("invalid")
-                for low, high in ((10, 0), (0, 10), (20, 10), (10, 49)):
-                    with self.subTest(low=low, high=high), self.assertRaisesRegex(ValueError, "c_low"):
-                        serve.benchmark_lswb.local("baseline", c_low=low, c_high=high)
-            devices.assert_not_called()
+        for low, high in ((10, 0), (0, 10), (20, 10), (10, 49)):
+            with self.subTest(low=low, high=high), self.assertRaisesRegex(ValueError, "c_low"):
+                validate_replay_options(low, high, 900, 48)
+        with self.assertRaisesRegex(ValueError, "duration"):
+            validate_replay_options(0, 0, 0, 48)
 
+    def _run_lswb(self, mode, *, c_low=0, c_high=0, pool=5_000_000):
+        from scripts.modal import serving_evals as ev
 
-    def _run_lswb(self, mode: str, pool: int = 5_000_000, **kwargs):
-        from scripts.modal import serve
-
-        lswb = self.root / "lswb"
-        (lswb / "replay").mkdir(parents=True, exist_ok=True)
-        (lswb / "replay/manifest.json").write_text(json.dumps(self._manifest([[100_000] * 6 for _ in range(60)])))
-        (lswb / "prepare-receipt.json").write_text("{}")
-        info = {
-            "tp_size": 4, "ep_size": 4, "kv_cache_format": serve.LSWB_SERVER_MODES[mode],
-            "random_seed": serve.LSWB_SEED, "max_running_requests": serve.LSWB_MAX_RUN,
-            "mem_fraction_static": 0.92, "cuda_graph_config": {"decode": {"bs": [136]}},
-            "max_total_num_tokens": pool,
-        }
-        points = []
+        run = self.root / "run"
+        run.mkdir(exist_ok=True)
+        replay = self.root / "replay"
+        replay.mkdir(exist_ok=True)
+        manifest = self._manifest([[100_000] * 6 for _ in range(60)])
+        receipt = {"selected_users": 60, "selected_requests": 360, "source_dataset_sha256": "a" * 64,
+                   "dataset_sha256": ev.runner.workload_sha256(manifest["records"])}
+        (replay / "manifest.json").write_text(json.dumps({**manifest, **receipt}))
+        (self.root / "prepare-receipt.json").write_text(json.dumps(receipt))
         with (
-            patch.object(serve, "MODEL_FAMILY", "dsv41"), patch.object(serve, "LSWB_ROOT", lswb),
-            patch.object(serve, "RESULTS_ROOT", self.root / "results"),
-            patch.object(serve, "REMOTE_REPO", kernels.REPO_ROOT),
-            patch.object(serve, "_kernel_extensions_ready", return_value=True),
-            patch.object(serve, "_check_devices", return_value=["H200"] * 4),
-            patch.object(serve, "_running_serving_server", return_value=nullcontext()) as boot,
-            patch.object(serve, "_http_json", return_value=info),
-            patch.object(serve, "_sanity_check", return_value=["ok"]),
-            patch.object(serve, "_run_replay_point", side_effect=lambda *a: points.append(a[2:])),
-            patch.object(serve.results_volume, "commit"),
+            patch.object(ev, "REPLAY_REQUESTS", 360), patch.object(ev, "REPLAY_USERS", 60),
+            patch.object(ev, "_http_json", return_value=self._info(mode, pool)),
+            patch.object(ev, "_sanity_check", return_value=["ok"]) as sanity,
+            patch.object(ev, "_run_replay_point") as point,
         ):
-            run = Path(serve.benchmark_lswb.local(mode, **kwargs))
-        return run, points, boot
+            commit_results = MagicMock()
+            ev.run_longswe_replay(kernels.REPO_ROOT, self._env(mode), run, self.root, c_low=c_low,
+                                  c_high=c_high, duration_s=900, timeout_s=3700, commit_results=commit_results)
+        self.assertEqual(commit_results.call_count, 2)
+        sanity.assert_called_once_with("30211", "deepseek-v4-1-flash")
+        return run, [p.args for p in point.call_args_list]
 
-    def test_lswb_boots_once_and_replays_matched_points_low_then_high(self):
-        run, points, boot = self._run_lswb("baseline")
+    def test_longswe_uses_paired_capacity_points_on_the_selected_server(self):
+        run, points = self._run_lswb("baseline")
         plan = json.loads((run / "c-plan.json").read_text())
-        # Each live session holds 100K..600K tokens; the plan comes from the 5M-token pool.
-        self.assertEqual([p[0] for p in points], [f"baseline-c{plan['c_low']}", f"baseline-c{plan['c_high']}"])
-        self.assertEqual([p[1] for p in points], [plan["c_low"], plan["c_high"]])
         self.assertLess(plan["c_low"], plan["c_high"])
         self.assertLessEqual(plan["peak_high"], 0.9 * 5_000_000)
-        boot.assert_called_once()
-        env = boot.call_args.args[0]
-        self.assertEqual((env["SERVING_MODE"], env["LSWB_EXECUTION"], env["MAX_RUN"], env["MEM_FRAC"]),
-                         ("baseline", "direct", "48", "0.92"))
-        self.assertEqual(boot.call_args.args[3], serve_markers := boot.call_args.args[3])
-        self.assertIn("CUDA out of memory", serve_markers)
-
-    def test_second_arm_reuses_given_c_and_fails_if_it_cannot_fit(self):
-        run, points, _ = self._run_lswb("remnant", c_low=2, c_high=3)
-        self.assertEqual([p[1] for p in points], [2, 3])
-        self.assertTrue(json.loads((run / "c-plan.json").read_text())["given"])
+        self.assertEqual([p[2].name for p in points], [f"baseline-c{plan['c_low']}", f"baseline-c{plan['c_high']}"])
+        for (_, env, _, concurrency, duration), expected in zip(points, (plan["c_low"], plan["c_high"])):
+            self.assertEqual(env["MODEL_NAME"], "deepseek-v4-1-flash")
+            self.assertEqual(env["LSWB_EXECUTION"], "direct")
+            self.assertEqual((concurrency, duration), (expected, 900))
+        run, points = self._run_lswb("remnant", c_low=2, c_high=3)
+        self.assertEqual([p[3] for p in points], [2, 3])
+        self.assertEqual(json.loads((run / "c-plan.json").read_text())["peak_high"], 300_000)
         with self.assertRaisesRegex(RuntimeError, "above the 3000000-token pool"):
             self._run_lswb("remnant", pool=3_000_000, c_low=30, c_high=48)
 
+    def test_replay_preparation_reuses_verified_volume_and_recovers_after_bad_input(self):
+        import gzip
+        from scripts.modal import serving_evals as ev
 
+        raw = {"id": "1", "created": 0, "token_name": "user", "messages": [{"role": "user", "content": "hi"}]}
+        packed = self.root / "longswebench.jsonl.gz"
+        packed.write_bytes(gzip.compress(json.dumps(raw).encode()))
+        with self.assertRaisesRegex(ValueError, "corpus"):
+            ev.prepare_replay(kernels.REPO_ROOT, self.root)
+        self.assertFalse((self.root / "replay").exists())
+        with patch.object(ev, "REPLAY_REQUESTS", 1), patch.object(ev, "REPLAY_USERS", 1):
+            receipt = ev.prepare_replay(kernels.REPO_ROOT, self.root)
+            packed.unlink()
+            self.assertEqual(ev.prepare_replay(kernels.REPO_ROOT, self.root), receipt)
+            (self.root / "prepare-receipt.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "differs"):
+                ev.read_replay_receipt(self.root)
 
+    def test_longbench_runs_real_launcher_against_selected_checkpoint(self):
+        from scripts.modal import serving_evals as ev
 
-
-
-
+        # Shell doubles capture lm-eval argv and return the resolved /server_info
+        # without importing inference dependencies, opening sockets or fetching data.
+        env = self._env()
+        fake_curl = self.root / "curl"
+        fake_curl.write_text(
+            '#!/bin/sh\ncase "$*" in\n *server_info*) echo "$TEST_INFO";;\n *http_code*) echo 200;;\nesac\n'
+        )
+        fake_eval = self.root / "lm-eval"
+        fake_eval.write_text('#!/bin/sh\n[ "$HF_HUB_OFFLINE" = 0 ] || exit 2\nprintf "%s\\n" "$@" > "$CAPTURE"\n')
+        for f in (fake_curl, fake_eval):
+            f.chmod(0o755)
+        capture = self.root / "argv"
+        for model, name in (("dsv4", "deepseek-v4-flash"), ("dsv41", "deepseek-v4-1-flash"), ("glm53", "glm53-flash")):
+            with self.subTest(model=model):
+                env.update(MODEL_FAMILY=model, MODEL_NAME=name, GPUS="0,1,2,3",
+                           HF_HUB_OFFLINE="1", LM_EVAL_BIN=str(fake_eval), CAPTURE=str(capture),
+                           TEST_INFO=json.dumps({"served_model_name": name, "context_length": 131072}),
+                           PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+                out = ev.run_longbenchv2(kernels.REPO_ROOT, env, self.root, 20)
+                argv = capture.read_text().splitlines()
+                self.assertEqual(argv[0], "run")
+                self.assertEqual(argv[argv.index("--tasks") + 1], "longbench2")
+                self.assertEqual(argv[argv.index("--output_path") + 1], str(out))
+                args = argv[argv.index("--model_args") + 1].split(",")
+                for arg in (f"model={name}", "base_url=http://127.0.0.1:30211/v1/completions",
+                            "tokenizer=/models/pinned-checkpoint", "max_length=131072"):
+                    self.assertIn(arg, args)
 
 
 class BuildLockTests(unittest.TestCase):

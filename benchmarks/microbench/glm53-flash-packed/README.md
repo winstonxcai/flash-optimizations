@@ -367,8 +367,8 @@ FlashInfer MXFP4 and V4.1 parsers; disable FlashInfer autotuning and eager
 DeepGEMM precompilation for this functional smoke. MHC arithmetic is preserved.
 No model-quality or serving-performance claim follows from this short request.
 
-Use the existing `scripts/modal/serve.py::prepare_serving_smoke` CPU entry point,
-then `::smoke_serving --run-id <unique-pair-id> --mode native|direct`, with
+Use the existing `scripts/modal/serving_qualification.py::prepare_serving_smoke` CPU entry point,
+then `::smoke_serving --run-id <unique-pair-id> --mode baseline|remnant`, with
 `REMNANT_INTEGRATION=v0.5.22`, the selected `REMNANT_MODEL_FAMILY=glm53|dsv41`
 and the CPU-verified `REMNANT_COMPILED_IMAGE`. The public dispatcher validates
 inputs and weights before scheduling. Parallel controllers use the same worker,
@@ -421,7 +421,7 @@ conservatively accounted, with the $3 reserve intact and 70.67 H100 minutes
 accounted under the 75-minute cap. No further jobs are scheduled. Remaining
 gates are the full V4.1 racecheck failure and both corrected V4.1 serving smokes.
 The two PRs remain unmerged and validation remains incomplete. Next use the
-maintained `serve.py::smoke_serving` entry point above after new authorization
+maintained `serving_qualification.py::smoke_serving` entry point above after new authorization
 and fresh preflight; diagnose the race failure with existing fixtures first.
 
 

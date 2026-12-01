@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start one production-fork SGLang server in the foreground.
 #
-# Usage: run-server.sh <cache-format> <model> <host> <port>
+# Usage: run-server.sh <cache-format> <model> <host> <port> [SGLang flags...]
 # Author: Winston Cai.
 # The caller owns process groups, logging, and cleanup. Shared server flags
 # live here so local-container and Modal launches cannot silently diverge.
@@ -145,6 +145,10 @@ if [ -n "${REMNANT_CAPTURE_DIR:-}" ]; then
   args+=(--disable-radix-cache --disable-overlap-schedule)
   [ -n "${SERVER_SEED:-}" ] || args+=(--random-seed 42)
 fi
+
+# Parent serving commands can override tuning defaults or add SGLang flags.
+# Retain each original argv element, including JSON and values with spaces.
+args+=("${@:5}")
 
 # Nsight attaches at launch but collects nothing until /start_profile asks
 # SGLang for CUDA_PROFILER. Do not enable startup profiling: loading weights

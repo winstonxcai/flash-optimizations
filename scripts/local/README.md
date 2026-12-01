@@ -1040,11 +1040,17 @@ supplies `--language-model-only` for GLM.
 in steps of 64. Omission keeps 256 of 512 coordinates. V4.1 reader layers
 inherit their owner's count. HiCache requires baseline.
 
-## V4.1 LongSWEbench on Modal
+## LongSWEbench on Modal
 
-Select `REMNANT_INTEGRATION=v0.5.22 REMNANT_MODEL_FAMILY=dsv41` for the
+For an authorized replay against a pinned model, run
+`python -m scripts.modal.serve longswe_replay --model dsv41 --cache-format baseline`.
+The command prepares the staged corpus on the `lswb-replay` volume and records
+both concurrency points under one server boot. Use `--help` for the replay
+duration and matching a previous run’s concurrency.
+
+For the original four-H200 V4.1 qualification protocol, select `REMNANT_INTEGRATION=v0.5.22 REMNANT_MODEL_FAMILY=dsv41` for the
 V4.1 checkpoint. After staging the replay corpus on the `lswb-replay` volume,
-use `scripts/modal/serve.py::prepare_lswb` to prepare it and
-`scripts/modal/serve.py::benchmark_lswb --mode baseline` or `--mode remnant` to
+use `scripts/modal/serving_qualification.py::prepare_lswb` to prepare it and
+`scripts/modal/serving_qualification.py::benchmark_lswb --mode baseline` or `--mode remnant` to
 run an arm. The replay uses TP4/EP4 and checks the server's resolved
 `kv_cache_format`. Historical replay records retain their original labels.

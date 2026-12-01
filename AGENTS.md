@@ -19,7 +19,7 @@ v0.5.18 and v0.5.22 integration pairs.
 | Fork integration and file map | `third_party/README.md` |
 | Fork integration history | `third_party/CHANGELOG.md` |
 | Local serving and evaluation | `scripts/local/` |
-| Modal workflows and local CPU checks | `scripts/modal/serve.py`, `kernels.py`, and `tests.py`; read their module docstrings |
+| Modal serving, qualification, and CPU checks | `scripts/modal/serve.py`, `serving_qualification.py`, `kernels.py`, and `tests.py` |
 | Maintained pruning data/training/evaluation | `training/`; read `training/README.md` |
 | Attention-aware pruning methods and findings | `docs/attention-aware-latent-kv-compression.md` |
 | Project findings and paper narrative | `docs/report.md` |
