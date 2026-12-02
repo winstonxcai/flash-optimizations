@@ -651,6 +651,8 @@ def verify_full(root, summary, record):
 
 
 def stage_inputs(args, inputs):
+    from modal.exception import NotFoundError
+
     args.cohort_sha256 = digest(args.cohort)
     validate_inputs(args.parquet, args.cohort, args.cohort_sha256)
     files = {
@@ -661,7 +663,7 @@ def stage_inputs(args, inputs):
     for remote, local in files.items():
         try:
             exists = bool(inputs.listdir(remote))
-        except FileNotFoundError:
+        except (FileNotFoundError, NotFoundError):
             exists = False
         if not exists:
             missing.append((remote, local))
