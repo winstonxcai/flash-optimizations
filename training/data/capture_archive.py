@@ -90,13 +90,31 @@ def combine(ranks, family, audit):
             owner = pieces[number % 4]
             if "raw" not in owner:
                 raise ValueError(f"missing owning rank for {rid}, layer {layer}")
-            if any(
-                p["position"] != owner["position"] or p["scale"] != owner["scale"]
-                or not compare_bytes(p["selection"], owner["selection"])
-                or not compare_bytes(p["valid"], owner["valid"])
-                for p in pieces
-            ):
-                raise ValueError(f"inconsistent layer selection for {rid}, layer {layer}")
+            for rank, piece in enumerate(pieces):
+                differences = [
+                    name for name in ("position", "scale") if piece[name] != owner[name]
+                ]
+                differences.extend(
+                    name for name in ("selection", "valid")
+                    if not compare_bytes(piece[name], owner[name])
+                )
+                if differences:
+                    owner_selection = owner["selection"][owner["valid"]].sort().values
+                    rank_selection = piece["selection"][piece["valid"]].sort().values
+                    physical_equal = compare_bytes(owner_selection, rank_selection)
+                    logical_equal = None
+                    if "logical" in owner and "logical" in piece:
+                        logical_equal = compare_bytes(
+                            owner["logical"].sort().values, piece["logical"].sort().values,
+                        )
+                    raise ValueError(
+                        f"inconsistent layer selection for {rid}, layer {layer}, "
+                        f"owner {number % 4}, rank {rank}: {', '.join(differences)}; "
+                        f"runtime positions {owner['position']}/{piece['position']}; "
+                        f"valid row counts {len(owner_selection)}/{len(rank_selection)}; "
+                        f"same physical multiset={physical_equal}, "
+                        f"same logical multiset={logical_equal}"
+                    )
             common = dict(owner)
             for key in ("q", "output", "sink", "lse"):
                 if key in owner:

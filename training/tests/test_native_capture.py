@@ -9,10 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from training.data.capture_archive import Archive, compare_bytes, decode, encode
+from training.data.capture_archive import Archive, combine, compare_bytes, decode, encode
 from training.data.capture_cohort import rank
 from training.data.capture_replay import glm_attention, glm_rows, validate
 from training.data.run_capture import body, workload
@@ -64,6 +65,24 @@ class NativeCaptureTests(unittest.TestCase):
         errors = validate(state, "glm53")
         self.assertEqual(errors.keys(), {192, 256})
         self.assertTrue(all(0 < error < 1 for error in errors.values()))
+
+    def test_rank_mismatch_distinguishes_order_from_membership(self):
+        owner = dict(
+            raw=torch.zeros((3, 512)), logical=torch.tensor([0, 2, 2]),
+            selection=torch.tensor([10, 12, 12, -1]), valid=torch.tensor([1, 1, 1, 0], dtype=torch.bool),
+            position=79_000, scale=1.0,
+        )
+        piece = dict(owner, selection=torch.tensor([12, 10, 12, -1]), logical=torch.tensor([2, 0, 2]))
+        records = [
+            dict(rank=rank, rid="capture1-test", family="dsv4", slots={0: {2: value}})
+            for rank, value in enumerate((owner, piece, owner, owner))
+        ]
+        with patch.dict("training.data.capture_archive.LAYERS", {"dsv4": (2,)}):
+            with self.assertRaisesRegex(ValueError, "same physical multiset=True, same logical multiset=True"):
+                combine(records, "dsv4", True)
+            piece["logical"] = torch.tensor([2, 0, 3])
+            with self.assertRaisesRegex(ValueError, "same logical multiset=False"):
+                combine(records, "dsv4", True)
 
     def test_history_slice_excludes_current_and_later_replies(self):
         trajectory = [{"role": role, "content": str(i)} for i, role in enumerate(
