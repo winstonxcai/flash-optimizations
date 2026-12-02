@@ -1054,3 +1054,76 @@ use `scripts/modal/serving_qualification.py::prepare_lswb` to prepare it and
 `scripts/modal/serving_qualification.py::benchmark_lswb --mode baseline` or `--mode remnant` to
 run an arm. The replay uses TP4/EP4 and checks the server's resolved
 `kv_cache_format`. Historical replay records retain their original labels.
+
+## Native long-context training capture
+
+This experiment asks whether we can collect replayable latent states for 500
+shared OpenHands prompts at least 85% as fast as matched capture-off inference,
+starting with V4 Flash on four H100s. GLM uses the same input histories and its
+own replies. The first decisions are whether selected-only GPU transfer is
+numerically valid and whether the resulting measured throughput and archive
+size support a 100,000-prompt run. Keep the capture and native baseline on the
+same checkpoint, sampler, scheduler and starting cache state. A failed replay
+or throughput gate stops scaling until the corresponding diagnostic is resolved.
+
+The full corpus and the generated selection index are external artifacts. The
+index keeps only source identities, row numbers, turn boundaries and proxy
+lengths. This preparation step needs `pyarrow` and `tiktoken`:
+
+```bash
+python -m training.data.capture_cohort index /path/to/trajectories.parquet /path/to/top100k.jsonl
+python -m training.data.capture_cohort select /path/to/top100k.jsonl /path/to/cohort.json
+```
+
+### Native GPU pilot
+
+Use a prepared upstream SGLang v0.5.22 CUDA environment on the allocated host.
+The launcher imports Python from the capture fork and uses the stock extensions
+installed in that environment. It verifies the checked-out source pins and the
+model config and checkpoint receipts before serving. The source changes live in
+the SGLang capture fork. For the independent V4 CPU oracle, use the existing
+ported benchmark reference at SGLang `e8d248a2037ce566e6f9e2dbd1cd45f5885de784`,
+`python/sglang/benchmark/remnant/calibrate.py`. Use its package checkout so the
+existing numerical reference can resolve its sibling modules.
+
+Set absolute paths on the host. `CAPTURE_ROOT` is a durable volume with room
+for the archive and temporary rank snapshots. Keep the model checkpoint and
+Parquet file available to both server and client. `CUDA_VISIBLE_DEVICES` selects
+the four devices already allocated to this host.
+
+```bash
+bash scripts/local/capture-latent.sh native-pilot audit dsv4 \
+  "$CHECKPOINT" "$PARQUET" "$COHORT" "$CAPTURE_ROOT" "$V4_REFERENCE"
+bash scripts/local/capture-latent.sh native-pilot performance dsv4 \
+  "$CHECKPOINT" "$PARQUET" "$COHORT" "$CAPTURE_ROOT" "$V4_REFERENCE"
+CAPTURE_AUDIT_SUMMARY="$AUDIT_BOOT/audit.json" \
+CAPTURE_PERFORMANCE_ROOT="$PERFORMANCE_BOOT" \
+bash scripts/local/capture-latent.sh native-pilot full dsv4 \
+  "$CHECKPOINT" "$PARQUET" "$COHORT" "$CAPTURE_ROOT" "$V4_REFERENCE"
+```
+
+The audit records all four ranks’ shared data and compares them before replay
+at 192 and 256 features. The performance phase loads once and runs 32 prompts
+each with zero, one, and up to four saved decode positions. The matched control
+uses the same scheduler and eager mode. For a separate ordinary Native
+comparison, start `capture-latent.sh native-server --ordinary` and use the
+`run_capture` module with the 32-prompt performance stage and zero positions.
+Use full collection after the audit and throughput gate pass. A completed
+prompt is one atomic archive transaction and can be resumed using the same
+archive root and a fresh boot. The observer requires independent request
+ownership. The current launch disables radix reuse for captured requests.
+
+The archive keeps sliding-window records and the selected raw rows, frequencies
+and native attention outputs. Identical row bytes in the same trajectory
+resolve to the same stored record. The reader validates checksums and restores
+duplicate rows and query order. Use the `capture_replay` adapter to load one
+V4 layer from the archive for training. GLM uses BF16 pre-normalization rows,
+FP8-rounded absorbed queries in the attention reference, and the actual index
+selections. Its launcher also requires sufficient HBM after allowance for the
+shadow and serving state.
+
+Record the ordinary and matched throughput, per-run startup, decode position
+coverage, durable and transient bytes, and failures. Before assigning a
+100K rollout estimate, validate native prefix reuse against independent replay
+and measure the incremental transfer and inference costs. Until then the
+comparison command reports the observed independent-replay rate.

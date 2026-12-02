@@ -9,8 +9,7 @@
 [submodule "third_party/flashmla-v0.5.22"]
 	path = third_party/flashmla-v0.5.22
 	url = https://github.com/winstonxcai/FlashMLA.git
-	branch = ds41-flash-packed
 [submodule "third_party/sglang-v0.5.22"]
 	path = third_party/sglang-v0.5.22
 	url = https://github.com/winstonxcai/sglang.git
-	branch = ds41-flash-packed
+	branch = remnant-capture/v0.5.22

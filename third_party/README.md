@@ -655,3 +655,13 @@ The source-pinned 24-case upstream decode comparison passed on H200: Direct
 adds +1.28947% batch-weighted complete-call overhead, with all numerical and
 changing-input graph checks passed. These are attention-only results; see the
 [per-case table](../benchmarks/microbench/glm53-flash-packed/README.md#completed-upstream-decode-result).
+
+## Native latent capture branch
+
+The parent and SGLang use `remnant-capture/v0.5.22`. The SGLang branch starts
+at stock v0.5.22 `baa9befa381511cd4d56f83980951e5a45fffc6d`. It adds opt-in
+observations of DeepSeek V4 C4 and GLM sparse MLA, with a shared sampler and a
+bounded device-side buffer. The FlashMLA pin is the stock
+`3620b63fc4ebe33950c50e1b7701b6607f44150e`. The Native capture launcher checks
+these pins independently of the Packed runner. See the
+[Native GPU pilot](../scripts/local/README.md#native-gpu-pilot).

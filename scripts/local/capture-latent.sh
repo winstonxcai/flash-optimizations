@@ -117,6 +117,90 @@ usage() {
   echo "usage: $0 run <image> <model> <scratch> <published> <seconds> [port]"
   echo "Requires the local shared serving image and four allocated, idle GPUs."
 }
+if [[ "${1:-}" == native-server ]]; then
+  shift
+  exec python3 -m training.data.capture_server "$@"
+fi
+native_pilot() (
+  if [[ $# -lt 7 || $# -gt 8 ]]; then
+    echo 'usage: capture-latent.sh native-pilot <audit|performance|full> <family> <checkpoint> <parquet> <cohort> <run-root> <reference-or-dash> [port]' >&2
+    exit 2
+  fi
+  stage=$1 family=$2 checkpoint=$3 parquet=$4 cohort=$5 root=$6 reference=$7 port=${8:-30312}
+  case "$stage" in audit|performance|full) ;; *) exit 2 ;; esac
+  mkdir -p -- "$root"
+  scratch=$(mktemp -d "$root/boot.XXXXXXXX")
+  server=
+  trap 'stop_group "$server"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  cd "$repo"
+  flags=()
+  if [[ "$stage" == audit ]]; then flags+=(--audit); fi
+
+  start_server() {
+    local boot_start=$SECONDS
+    set +m
+    setsid bash "$repo/scripts/local/capture-latent.sh" native-server \
+      --family "$family" --checkpoint "$checkpoint" --scratch "$scratch/ranks" --port "$port" \
+      --concurrency "${CAPTURE_CONCURRENCY:-2}" --memory-fraction "${CAPTURE_MEM_FRAC:-0.86}" \
+      "${flags[@]}" >"$scratch/server.log" 2>&1 &
+    server=$!
+    until [[ -s "$scratch/ranks/boot.json" ]] && \
+      kill -0 "$server" 2>/dev/null && \
+      curl --fail --silent --max-time 3 "http://127.0.0.1:$port/health" >/dev/null; do
+      if ! kill -0 "$server" 2>/dev/null || (( SECONDS - boot_start >= 1800 )); then
+        echo "Capture startup failed or timed out. Inspect $scratch/server.log" >&2
+        exit 1
+      fi
+      sleep 2
+    done
+    printf '%s\n' "$((SECONDS - boot_start))" >"$scratch/startup-seconds.txt"
+  }
+
+  run_client() {
+    local quota=$1 name=$2 revision source
+    read -r revision source < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["model_revision"], d["pins"]["sglang"])' "$scratch/ranks/boot.json")
+    local -a ref=()
+    if [[ "$reference" != - ]]; then ref+=(--reference "$reference"); fi
+    python3 -m training.data.run_capture \
+      --family "$family" --model "$family" --model-revision "$revision" --server-source "$source" \
+      --stage "$stage" --positions "$quota" --cohort "$cohort" --parquet "$parquet" \
+      --endpoint "http://127.0.0.1:$port" --concurrency "${CAPTURE_CONCURRENCY:-2}" \
+      --archive "$root/archive-$name" --scratch "$scratch/ranks" \
+      --summary "$scratch/$name.json" "${ref[@]}"
+  }
+
+  case "$stage" in
+    audit)
+      start_server
+      run_client 1 audit
+      ;;
+    performance)
+      start_server
+      for quota in 0 1 4; do
+        run_client "$quota" "performance-$quota"
+      done
+      python3 -m training.data.compare_capture \
+        "$scratch/performance-0.json" "$scratch/performance-1.json" "$scratch/performance-4.json" \
+        | tee "$scratch/comparison.json"
+      ;;
+    full)
+      python3 -m training.data.compare_capture --qualify \
+        "${CAPTURE_AUDIT_SUMMARY:?set CAPTURE_AUDIT_SUMMARY}" \
+        "${CAPTURE_PERFORMANCE_ROOT:?set CAPTURE_PERFORMANCE_ROOT}" "$family" "$cohort"
+      start_server
+      run_client 1 full
+      ;;
+  esac
+  echo "Capture artifacts in $scratch"
+)
+
+if [[ "${1:-}" == native-pilot ]]; then
+  shift
+  native_pilot "$@"
+  exit $?
+fi
 [[ $# -gt 0 ]] || { usage >&2; exit 2; }
 case "$1" in
   _preflight) [[ $# -eq 2 ]] || exit 2; preflight_image "$2" ;;

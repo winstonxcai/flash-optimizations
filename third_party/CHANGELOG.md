@@ -605,3 +605,20 @@ segments; 10 focused CPU contracts and independent targeted review pass, GPU
 repair validation remains pending. Aggregate conservative cost is $5.25799667,
 50.67854 H100 minutes; all containers stopped. The no-corrective-launch rule
 stopped further execution. No performance result or serving-default change.
+
+## 2026-12-02 Native V4 and GLM latent capture
+
+- Parent base `ebaea3e48b5f3003bf9812a680ac649725839dad`, SGLang
+  `7940d13c1c4d9bef7cf6a9b1f07039efb89ef0ac`, FlashMLA
+  `3620b63fc4ebe33950c50e1b7701b6607f44150e`.
+- Freeze the 100,000 longest turns of the pinned Nebius corpus and select 500
+  prompts in repository-disjoint 400/50/50 splits. The index has 7,919
+  trajectories and 92,081 turns after a trajectory's first eligible turn.
+  Cohort manifest SHA-256
+  `fff996910c7c52b039304d8d02dde2d29bb8dd3a7147a33e66c5ac932848b89b`.
+- The CPU checks cover byte-exact archives, rollback, sparse replay with
+  padding and repeats, and cohort and sampler identity. A historical V4
+  all-head sample passes the 192/256 replay checks after archive round-trip.
+  GPU timing, live capture, GPU prefix reuse and the two
+  500-prompt captures remain open. Current capture requires independent
+  request ownership and records cross-turn archive deduplication.
