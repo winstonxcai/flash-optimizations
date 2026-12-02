@@ -519,10 +519,7 @@ def verify_archives(publisher, summary, *, allow_preserved=False):
     return records, snapshots
 
 
-def check_prefix_replay(root, summaries):
-    import torch
-    from training.data.capture_archive import Archive, compare_bytes
-
+def check_prefix_replay(summaries):
     warm = summaries["warm"]["requests"]
     cold = summaries["cold"]["requests"]
     forced_miss = summaries["eviction"]["requests"]
@@ -536,27 +533,42 @@ def check_prefix_replay(root, summaries):
         raise ValueError("Native eviction did not release raw pages and force the expected cold third turn")
     if not any(r["cached_tokens"] for r in summaries["natural"]["requests"][1:]):
         raise ValueError("natural replies did not exercise the trajectory sampler with reuse")
-    for name, items in (("warm", warm), ("eviction", forced_miss)):
-        with Archive(root / "cold/snapshots", cold[0]["trajectory"],
-                     snapshot=next((root / "cold/snapshots").glob("*.sqlite3"))) as reference, Archive(
-            root / name / "snapshots", items[0]["trajectory"],
-            snapshot=next((root / name / "snapshots").glob("*.sqlite3")),
-        ) as trial:
-            for expected, measured in zip(cold, items, strict=True):
-                if (expected["rid"] != measured["rid"] or expected["usage"] != measured["usage"]
-                        or expected["fixed_token_id"] != measured["fixed_token_id"]):
-                    raise ValueError("fixed replay workload changed between prefix trials")
-                left, right = reference.read(expected["rid"])[0], trial.read(measured["rid"])[0]
-                for layer, a in left.items():
-                    b = right[layer]
-                    ai = a["logical"].argsort(stable=True)
-                    bi = b["logical"].argsort(stable=True)
-                    if a["position"] != b["position"] or any(
-                        not compare_bytes(a[field][ai], b[field][bi])
-                        for field in ("logical", "raw", "native", "frequencies")
-                    ):
-                        raise ValueError(f"raw or Native row mismatch for {expected['rid']}, C4 layer {layer}")
-                    torch.testing.assert_close(a["output"].float(), b["output"].float(), atol=0.02, rtol=0.02)
+
+
+def check_fixed_pair(root, reference, trial, *, first_only=False):
+    import torch
+    from training.data.capture_archive import Archive, compare_bytes
+
+    def snapshot(label):
+        path = root / label / "snapshots"
+        published, = path.glob("*.sqlite3")
+        return published
+
+    name, items = trial
+    cold, first = reference
+    if first_only:
+        first = first[:1]
+        items = items[:1]
+    with Archive(root, first[0]["trajectory"], snapshot=snapshot(cold)) as left_store, Archive(
+        root, items[0]["trajectory"], snapshot=snapshot(name),
+    ) as right_store:
+        for expected, measured in zip(first, items, strict=True):
+            if (expected["rid"] != measured["rid"] or expected["usage"] != measured["usage"]
+                    or expected["fixed_token_id"] != measured["fixed_token_id"]):
+                raise ValueError("fixed replay workload changed between prefix trials")
+            left = left_store.read(expected["rid"])[0]
+            right = right_store.read(measured["rid"])[0]
+            for layer, a in left.items():
+                b = right[layer]
+                ai = a["logical"].argsort(stable=True)
+                bi = b["logical"].argsort(stable=True)
+                if a["position"] != b["position"]:
+                    raise ValueError(f"fixed decode position changed for {expected['rid']}, layer {layer}")
+                for field in ("logical", "raw", "native", "frequencies"):
+                    if not compare_bytes(a[field][ai], b[field][bi]):
+                        raise ValueError(f"{name} vs {cold}: {field} mismatch for "
+                                         f"{expected['rid']}, C4 layer {layer}")
+                torch.testing.assert_close(a["output"].float(), b["output"].float(), atol=0.02, rtol=0.02)
 
 
 def project_capture(summary, first_count=None, later_count=None):
@@ -809,6 +821,7 @@ def capture_profiles(args, identity):
     if args.stage == "prefix-check":
         return [("prefix-check", 2, [
             ("cold", 2, 1, dict(prefix_reuse="off", fixed_continuation=True)),
+            ("cold-repeat", 2, 1, dict(prefix_reuse="off", fixed_continuation=True)),
             ("warm", 2, 1, dict(fixed_continuation=True)),
             ("eviction", 2, 1, dict(fixed_continuation=True, flush_before_turn=2)),
             ("natural", 2, 1, {}),
@@ -926,10 +939,14 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                             if publisher is not None and previous is not None:
                                 _, active = publisher.recover(archive)
                                 publisher.prune_unreferenced(active)
+                            trial_groups = [groups[0][:1]] if name == "cold-repeat" else groups
                             summary = summaries[name] = run_trial(
                                 args, parquet, cohort, boot, attempt / f"{name}.json",
-                                quota, publisher, archive, deadline, groups, client_concurrency, **options,
+                                quota, publisher, archive, deadline, trial_groups, client_concurrency, **options,
                             )
+                            if name in ("cold-repeat", "warm", "eviction"):
+                                check_fixed_pair(root, ("cold", summaries["cold"]["requests"]),
+                                                 (name, summary["requests"]), first_only=name == "cold-repeat")
                             if args.stage in ("screen", "interaction"):
                                 decision = screen_point(summary, client_concurrency, sum(map(len, groups)))
                                 if decision["passed"]:
@@ -960,7 +977,7 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                             or (mode != "interaction-common" and decision["passed"])):
                         break
             if args.stage == "prefix-check":
-                check_prefix_replay(root, summaries)
+                check_prefix_replay(summaries)
                 write_json(root / "qualified.json", dict(
                     stage="prefix-check", passed=True, identity=identity, attempt=attempt_name,
                 ))

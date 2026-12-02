@@ -1200,9 +1200,11 @@ throughput includes durable publication and excludes boot time.
 
 Run `prefix-check` on four H100s at C2 before comparing the hardware. It uses
 one frozen training trajectory and two forced continuation tokens per turn
-to observe a common decode position. It checks cold, warm, and forced
-Native eviction cases with all ranks and the existing CPU attention replay.
-The natural-reply trial validates the usual reservoir and archive path. The
+to observe a common decode position. Fixed requests order C4 selections by
+logical row before attention, preserving membership and duplicates. An
+independent cold first-turn repeat checks numerical repeatability before
+the warm and eviction trials. The natural-reply trial uses the regular
+attention order, reservoir, and archive path. The
 probe uses the idle flush boundary to explicitly evict Native pages first and
 assert that their raw pages are released before resetting the cache.
 

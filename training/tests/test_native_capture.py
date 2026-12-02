@@ -174,6 +174,14 @@ class NativeCaptureTests(unittest.TestCase):
         module.release_prefix(incoming, cache, False)
         self.assertFalse(observer.retained)
 
+    def test_fixed_diagnostic_uses_logical_order_and_keeps_duplicates(self):
+        module = self.load_observer()
+        physical = torch.tensor([[88, -1, 13, 50, 50]], dtype=torch.int32)
+        logical = torch.tensor([[2, -1, 0, 1, 1]], dtype=torch.int32)
+        module.order_fixed_selection(physical, logical)
+        self.assertEqual(physical.tolist(), [[13, 50, 50, 88, -1]])
+        self.assertEqual(logical.tolist(), [[0, 1, 1, 2, -1]])
+
     def test_shared_sampling_and_slot_lifetime(self):
         module = self.load_observer()
         observer = module.Observer.__new__(module.Observer)
