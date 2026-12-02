@@ -1151,7 +1151,9 @@ python -m scripts.modal.capture full --model dsv4 --run-id "$PAIR_ID" \
 
 The default cohort SHA-256 is the frozen 500-prompt cohort with the top-100K
 population metadata. Pass the hash printed by `prepare` as `--cohort-sha256`
-on subsequent commands if using the equivalent original cohort file. Checkpoints
+on subsequent commands if using the equivalent original cohort file. Use
+`--download-parquet` in place of `--parquet "$PARQUET"` to fetch and verify the
+same pinned public dataset on the CPU worker. Checkpoints
 and inputs are mounted read-only. `prepare` verifies all model files and the
 image before a GPU task can run. The capture image is built from stock SGLang
 v0.5.22 CUDA 13.0 with the pinned capture Python fork and a separate V4 replay

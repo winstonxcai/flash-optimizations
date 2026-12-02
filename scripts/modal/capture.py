@@ -35,6 +35,10 @@ MEMORY_FRACTION = 0.86
 ORACLE = Path("reference/python/sglang/benchmark/remnant/calibrate.py")
 BASE_DIGEST = "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e"
 COHORT = "fff996910c7c52b039304d8d02dde2d29bb8dd3a7147a33e66c5ac932848b89b"
+DATASET_URL = (
+    "https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories"
+    f"/resolve/{DATASET_REVISION}/trajectories.parquet"
+)
 MODELS, INPUTS, RESULTS = map(Path, ("/models", "/inputs", "/results"))
 INPUT_VOLUME = "remnant-capture-inputs"
 RESULT_VOLUME = "remnant-capture-results"
@@ -163,7 +167,9 @@ def parse_args(argv=None):
         cmd = stages.add_parser(stage, allow_abbrev=False)
         cmd.add_argument("--model", choices=GPUS, default="dsv4")
         if stage == "prepare":
-            cmd.add_argument("--parquet", type=Path, required=True)
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument("--parquet", type=Path)
+            source.add_argument("--download-parquet", action="store_true")
             cmd.add_argument("--cohort", type=Path, required=True)
             continue
         cmd.add_argument("--cohort-sha256", default=COHORT, type=checked_hash)
@@ -344,7 +350,25 @@ def run_root(args, stage=None, run_id=None):
     return RESULTS / args.model / (stage or args.stage) / (run_id or args.run_id)
 
 
-def prepare_remote(args, image_identity):
+def fetch_parquet(path):
+    import requests
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with requests.get(DATASET_URL, timeout=(15, 45), stream=True) as response:
+            response.raise_for_status()
+            with temporary.open("xb") as file:
+                for chunk in response.iter_content(chunk_size=8 * 2**20):
+                    file.write(chunk)
+        if digest(temporary) != DATASET_SHA256:
+            raise ValueError("downloaded Nebius Parquet hash mismatch")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def prepare_remote(args, image_identity, writable_inputs=None):
     check_image()
     if digest(REPO / IMAGE_MANIFEST) != image_identity:
         raise ValueError("resolved image source manifest differs from the submitted image")
@@ -354,6 +378,9 @@ def prepare_remote(args, image_identity):
     checkpoint["weight_index_sha256"] = digest(path / "model.safetensors.index.json")
     parquet = INPUTS / DATASET_SHA256 / "trajectories.parquet"
     cohort = INPUTS / args.cohort_sha256 / "cohort.json"
+    if writable_inputs is not None and not parquet.is_file():
+        fetch_parquet(parquet)
+        writable_inputs.commit()
     manifest = validate_inputs(parquet, cohort, args.cohort_sha256)
     if args.stage == "full":
         paired_groups(manifest, args.replace_trajectory)
@@ -654,11 +681,10 @@ def stage_inputs(args, inputs):
     from modal.exception import NotFoundError
 
     args.cohort_sha256 = digest(args.cohort)
-    validate_inputs(args.parquet, args.cohort, args.cohort_sha256)
-    files = {
-        f"/{DATASET_SHA256}/trajectories.parquet": args.parquet,
-        f"/{args.cohort_sha256}/cohort.json": args.cohort,
-    }
+    files = {f"/{args.cohort_sha256}/cohort.json": args.cohort}
+    if args.parquet is not None:
+        validate_inputs(args.parquet, args.cohort, args.cohort_sha256)
+        files[f"/{DATASET_SHA256}/trajectories.parquet"] = args.parquet
     missing = []
     for remote, local in files.items():
         try:
@@ -687,8 +713,10 @@ def submit(args, context):
     if args.stage == "prepare":
         stage_inputs(args, inputs)
     mounts = {str(MODELS): checkpoint.read_only(), str(INPUTS): inputs.read_only()}
+    writable_inputs = inputs if args.stage == "prepare" and args.download_parquet else None
+    prepare_mounts = {**mounts, str(INPUTS): inputs} if writable_inputs is not None else mounts
     cpu_prepare = app.function(
-        image=image, volumes=mounts, timeout=600, cpu=4, memory=8192, retries=0,
+        image=image, volumes=prepare_mounts, timeout=600, cpu=4, memory=8192, retries=0,
     )(prepare_remote)
 
     if args.stage != "prepare":
@@ -709,7 +737,7 @@ def submit(args, context):
         )(check_run)
 
     with modal.enable_output(), app.run():
-        model_details = cpu_prepare.remote(args, image_identity)
+        model_details = cpu_prepare.remote(args, image_identity, writable_inputs)
         result = dict(
             model=args.model, model_details=model_details, image_id=image.object_id,
             image_source_manifest=image_identity, cohort=args.cohort_sha256,
