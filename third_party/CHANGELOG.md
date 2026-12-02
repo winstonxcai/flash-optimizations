@@ -13,6 +13,15 @@ records rather than this milestone log.
 
 ## Unreleased
 
+- Capture parent `ef0ae4d` pins SGLang `062b5655` and stock FlashMLA
+  `3620b63fc4eb`. V4 trajectory capture ties raw C4 retention to Native
+  prefix admission and page release, with deterministic independent and
+  reuse trials. Parent `310b343` and SGLang `9bcb13e2` introduced the
+  independent H100/H200 screen and device measurements on the same FlashMLA
+  pin. The focused 18-test CPU suite passed. GPU headroom, retained output
+  equivalence and the combined throughput gates require live qualification.
+  Revert `ef0ae4d` to keep the screen with independent prompts.
+
 - Parent `a49a4e7` pins SGLang
   `e8d248a2037c` and FlashMLA `6da3a5781203`. The shared DeepSeek kernel uses
   tiled BF16 probability operands and bounded split-K. Fixed-width C4 validates
