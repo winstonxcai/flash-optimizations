@@ -1165,9 +1165,9 @@ about $10.17 for the full GPU worker window at list rates, plus image build,
 CPU validation and storage. Audit qualification runs in a CPU worker after the GPU
 phase completes. The 32-prompt run starts ordinary Native and the matched
 diagnostic in sequence. The one-position variant must reach at least 85% of
-both controls before full capture. The 100K estimates use measured capture
-costs and assume independent requests until prefix reuse is validated. The full
-run projects GPU-days only from an uninterrupted 500-prompt measurement.
+both controls before full capture. Independent and trajectory runs use their
+respective projections. The full run projects GPU-days only from an
+uninterrupted 500-prompt measurement.
 Resumed runs report the last attempt's rate and number of fresh prompts.
 
 #### V4 concurrency screen
@@ -1195,6 +1195,64 @@ Stop the ladder at the first failed point and keep its measurements. The
 per-rank records contain model-forward tokens and CUDA elapsed time by phase,
 allocator peaks, sampled free memory, and peak raw-buffer bytes. Request
 throughput includes durable publication and excludes boot time.
+
+#### V4 trajectory reuse and hardware comparison
+
+Run `prefix-check` on four H100s at C2 before comparing the hardware. It uses
+one frozen training trajectory and two forced continuation tokens per turn
+to observe a common decode position. It checks cold, warm, and forced
+Native eviction cases with all ranks and the existing CPU attention replay.
+The natural-reply trial validates the usual reservoir and archive path. The
+probe uses the idle flush boundary to explicitly evict Native pages first and
+assert that their raw pages are released before resetting the cache.
+
+```bash
+python -m scripts.modal.capture prefix-check --run-id "$PREFIX_ID" \
+  --timeout-minutes 30
+python -m scripts.modal.capture interaction --gpu "$GPU" --concurrency "$SCREEN_CEILING" \
+  --common-concurrency "$COMMON_C" --screen-id "$SCREEN_ID" --prefix-check-id "$PREFIX_ID" \
+  --run-id "$INTERACTION_ID" --timeout-minutes "$INTERACTION_MINUTES"
+```
+
+Run interaction once per hardware type using its own screen and the same
+prefix check. Use C8 if both screens pass there. For a C4 comparison, first
+measure H200 C4 with `screen --ladder 4`. The 128-prompt interaction workload
+uses 32 four-turn training trajectories. Paired warm and cold trials at the
+common load share an image, server ceiling and raw tensor layout. A cold
+turn receives a unique cache namespace. A warm trajectory shares a namespace
+between its turns. A faster screened load gets a separate boot with a matching
+server ceiling. If it fails with intact measurements, the worker tests
+smaller previously screened loads within its deadline.
+
+Use the selected concurrency from each interaction record for the
+two-prompt audit and the ordinary/matched performance gate. Then compare
+the two interaction `qualified.json` files with the corresponding passing
+performance records and effective allocation rates. Choose one hardware
+configuration for the 500 prompts.
+
+```bash
+python -m scripts.modal.capture audit --gpu "$GPU" --concurrency "$FINALIST_C" \
+  --prefix-reuse trajectory --interaction-id "$INTERACTION_ID" --run-id "$AUDIT_ID"
+python -m scripts.modal.capture performance --gpu "$GPU" --concurrency "$FINALIST_C" \
+  --prefix-reuse trajectory --interaction-id "$INTERACTION_ID" --run-id "$PERFORMANCE_ID" \
+  --audit-id "$AUDIT_ID" --timeout-minutes "$PERF_MINUTES"
+
+# The four paths are locally downloaded qualified.json files.
+python -m scripts.modal.capture compare-hardware \
+  --h100 "$H100_INTERACTION" --h200 "$H200_INTERACTION" \
+  --h100-performance "$H100_PERFORMANCE" --h200-performance "$H200_PERFORMANCE" \
+  --h100-usd-per-hour "$H100_RATE" --h200-usd-per-hour "$H200_RATE"
+
+python -m scripts.modal.capture full --gpu "$GPU" --concurrency "$FINALIST_C" \
+  --prefix-reuse trajectory --interaction-id "$INTERACTION_ID" --run-id "$PAIR_ID" \
+  --audit-id "$AUDIT_ID" --performance-id "$PERFORMANCE_ID" --timeout-minutes "$FULL_MINUTES"
+```
+
+The comparison weights 7,919 first turns and 92,081 later turns using observed
+end-to-end turn time and measured client occupancy. It reports projections,
+with one model startup, at the supplied compute rates. Longer histories,
+restarts, fewer prefix hits, or different decode lengths can change the
+100K cost. Each stage uses a bounded allocation with zero retries.
 
 The output root is `remnant-capture-results/<model>/<stage>/<run-id>`. Use the
 same full-stage run ID for both model families. Restore an interrupted full

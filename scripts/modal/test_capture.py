@@ -49,6 +49,48 @@ class CaptureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             capture.engineering_groups(manifest, 4, 32)
 
+    def test_capture_projection_weights_and_calibrates_overlap(self):
+        summary = dict(
+            wall_seconds=30,
+            by_turn={
+                "first": dict(requests=2, elapsed_request_seconds=40, archive_growth_bytes=20),
+                "later": dict(requests=4, elapsed_request_seconds=20, archive_growth_bytes=16),
+            },
+        )
+        result = capture.project_capture(summary, 10, 90)
+        self.assertEqual(result["mean_client_occupancy"], 2)
+        self.assertAlmostEqual(result["projected_worker_hours"], (10 * 20 + 90 * 5) / 2 / 3600)
+        self.assertEqual(result["projected_tib"], (10 * 10 + 90 * 4) / 2**40)
+
+    def test_interaction_uses_only_passing_screen_points_for_own_hardware(self):
+        args = capture.parse_args(["interaction", "--gpu", "h200", "--concurrency", "32",
+                                   "--run-id", "both", "--timeout-minutes", "60",
+                                   "--screen-id", "screen", "--prefix-check-id", "prefix"])
+        names = ("model", "model_details", "image_id", "image_source_manifest", "cohort",
+                 "parquet", "context", "memory_fraction")
+        identity = dict.fromkeys(names, "pinned")
+        identity["gpu"] = "H200:4"
+        record = dict(identity=identity, status="complete", points=[
+            dict(concurrency=8, passed=True, verified_prompts_per_hour=10),
+            dict(concurrency=16, passed=True, verified_prompts_per_hour=20),
+            dict(concurrency=24, passed=False, verified_prompts_per_hour=None),
+        ])
+        with patch.object(capture, "read_json", return_value=record):
+            self.assertEqual(capture.interaction_screen(args, identity), [16, 8])
+            with self.assertRaisesRegex(ValueError, "own hardware"):
+                capture.interaction_screen(args, {**identity, "gpu": "H100!:4"})
+
+    def test_interaction_uses_a_common_ceiling_and_retests_faster_lower_load(self):
+        args = capture.parse_args(["interaction", "--gpu", "h100", "--concurrency", "8",
+                                   "--run-id", "both", "--timeout-minutes", "60",
+                                   "--screen-id", "screen", "--prefix-check-id", "prefix"])
+        with patch.object(capture, "interaction_screen", return_value=[4, 8]):
+            common, peak = capture.capture_profiles(args, {})
+        self.assertEqual(common, ("interaction-common", 8, [
+            ("cold-c8", 8, 1, {"prefix_reuse": "off"}), ("warm-c8", 8, 1, {}),
+        ]))
+        self.assertEqual(peak, ("interaction-c4", 4, [("warm-c4", 4, 1, {})]))
+
     def test_wrong_fork_pin_and_tampered_image_are_rejected(self):
         hook = self.root / "hook.py"
         hook.write_text("original")

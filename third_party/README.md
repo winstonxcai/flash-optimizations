@@ -665,3 +665,11 @@ bounded device-side buffer. The FlashMLA pin is the stock
 `3620b63fc4ebe33950c50e1b7701b6607f44150e`. The Native capture launcher checks
 these pins independently of the Packed runner. See the
 [Native GPU pilot](../scripts/local/README.md#native-gpu-pilot).
+
+On the capture branch, V4 trajectory reuse keeps raw FP32 C4 blocks on their
+owning TP rank and caps Native radix matches at the available raw prefix.
+Rebinding uses the admitted full-token slots. Native full-page eviction
+invalidates retained blocks through the common free action. The client
+isolates trajectory cache namespaces and preserves each turn's own query,
+sampling decision and Native output. The [Modal capture workflow](../scripts/local/README.md#v4-trajectory-reuse-and-hardware-comparison)
+qualifies this opt-in path and the H100/H200 concurrency screen.

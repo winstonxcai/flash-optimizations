@@ -118,7 +118,7 @@ class NativeCaptureTests(unittest.TestCase):
         manifest = {"audit": [p1._asdict()], "splits": {"train": {"main": [[p1._asdict(), p2._asdict()]]}}}
         self.assertEqual(workload(manifest, "full")[0][1]["turn"], 1)
 
-    def test_shared_sampling_and_slot_lifetime(self):
+    def load_observer(self):
         runtime = Path(__file__).resolve().parents[2] / "third_party/sglang-v0.5.22/python/sglang/srt/latent_capture.py"
         spec = importlib.util.spec_from_file_location("test_native_observer", runtime)
         module = importlib.util.module_from_spec(spec)
@@ -126,6 +126,56 @@ class NativeCaptureTests(unittest.TestCase):
         self.addCleanup(sys.modules.pop, spec.name)
         spec.loader.exec_module(module)
         module._ROOT = "unused"
+        return module
+
+    def test_trajectory_rebind_order_and_eviction(self):
+        module = self.load_observer()
+        module._PREFIX = True
+        module.RAW_BLOCK_ROWS = 2
+        observer = module.Observer.__new__(module.Observer)
+        observer.max_active, observer.error, observer.requests, observer.retained = 1, None, {}, {}
+        observer.page_rows, observer.invalid = 1, set()
+        module._CAPTURE = observer
+        namespace = "a" * 32
+        rid = f"capture1-test-{'b' * 32}-{namespace}-more-fixed"
+        incoming = SimpleNamespace(rid=rid, cache_salt=namespace)
+        chunks = {0: torch.tensor([[1.0] * 512, [2.0] * 512]),
+                  1: torch.tensor([[3.0] * 512, [4.0] * 512])}
+        observer.retained[namespace] = module.RetainedPrefix({2: chunks}, [10, 11, 12, 13])
+        self.assertEqual(module.prefix_limit(incoming, 4), 16)
+        module.evict_prefix(torch.arange(48, 52), 4)
+        self.assertEqual(module.prefix_limit(incoming, 4), 8)
+        self.assertEqual(set(observer.retained[namespace].pages[2]), {0})
+        foreign = SimpleNamespace(rid=f"capture1-test-{'b' * 32}-{'c' * 32}-last", cache_salt="c" * 32)
+        self.assertEqual(module.prefix_limit(foreign, 4), 0)
+        with self.assertRaisesRegex(ValueError, "namespace"):
+            module.prefix_limit(SimpleNamespace(rid=rid, cache_salt="other"), 4)
+        mode = SimpleNamespace(is_extend=lambda: True)
+        token_pool = SimpleNamespace(req_to_token=torch.arange(40, 52).reshape(1, 12))
+        batch = SimpleNamespace(forward_mode=mode, rids=[rid], req_pool_indices=[0],
+                                extend_prefix_lens_cpu=[8], extend_seq_lens_cpu=[4])
+        observer.adopt(batch, token_pool)
+        request = observer.requests[rid]
+        self.assertEqual(request.slots, {10: 0, 11: 1})
+        self.assertEqual(request.cached_tokens, 8)
+        self.assertFalse(observer.retained)
+        self.assertEqual(observer.gather_pages(request, 2, [1, 0, 1], chunks[0])[:, 0].tolist(), [2, 1, 2])
+        # Canonical slots can change after chunk insertion. The raw state
+        # remains in logical order and must follow the new request mapping.
+        token_pool.req_to_token[0, :8] = torch.arange(80, 88)
+        observer.adopt(batch, token_pool)
+        self.assertEqual(request.slots, {20: 0, 21: 1})
+        incoming.finished_reason = SimpleNamespace(to_json=lambda: {"type": "length"})
+        incoming.origin_input_ids = list(range(8))
+        incoming.kv = SimpleNamespace(req_pool_idx=0, cache_protected_len=8)
+        cache = SimpleNamespace(page_size=4, req_to_token_pool=token_pool)
+        module.release_prefix(incoming, cache, True)
+        self.assertEqual(observer.retained[namespace].native_pages, [20, 21])
+        module.release_prefix(incoming, cache, False)
+        self.assertFalse(observer.retained)
+
+    def test_shared_sampling_and_slot_lifetime(self):
+        module = self.load_observer()
         observer = module.Observer.__new__(module.Observer)
         observer.max_active, observer.error, observer.requests, observer.owners = 2, None, {}, {}
         observer.invalid, observer.rank = set(), 0

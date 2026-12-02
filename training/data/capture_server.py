@@ -91,7 +91,7 @@ def prepare(args):
     layer_count = 21 if args.family == "dsv4" else 11
     shadow_rows = (args.context + 3) // 4 if args.family == "dsv4" else args.context
     raw_width = 512 * (4 if args.family == "dsv4" else 2)
-    layers_per_rank = layer_count if args.audit else (layer_count + 3) // 4
+    layers_per_rank = layer_count if args.audit or args.all_ranks else (layer_count + 3) // 4
     shadow = args.concurrency * shadow_rows * raw_width * layers_per_rank
     if any(f["free_bytes"] - f["capacity_bytes"] * args.memory_fraction <
            shadow + (2 << 30) for f in devices):
@@ -145,6 +145,9 @@ def main():
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--gpu", choices=("h100", "h200"))
     parser.add_argument("--measure-capture", action="store_true")
+    parser.add_argument("--prefix-reuse", choices=("off", "trajectory"), default="off")
+    parser.add_argument("--all-ranks", action="store_true",
+                        help="capture row evidence from all four ranks during a trajectory probe")
     parser.add_argument("--port", type=int, default=30312)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--audit", action="store_true")
@@ -154,6 +157,10 @@ def main():
     args = parser.parse_args()
     if args.context < 1 or args.concurrency < 1 or not 0 < args.memory_fraction < 1:
         parser.error("positive context/concurrency and 0 < memory fraction < 1 required")
+    if args.prefix_reuse != "off" and args.family != "dsv4":
+        parser.error("trajectory reuse requires the V4 capture backend")
+    if args.all_ranks and (args.prefix_reuse == "off" or args.ordinary):
+        parser.error("--all-ranks requires a trajectory capture boot")
     details = prepare(args)
     print(json.dumps(details), flush=True)
     if args.check:
@@ -166,9 +173,10 @@ def main():
         PYTHONPATH=runtime + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
         REMNANT_NATIVE_CAPTURE_DIR=str(args.scratch.resolve()),
         REMNANT_NATIVE_CAPTURE_MODEL=args.family,
-        REMNANT_NATIVE_CAPTURE_AUDIT=str(int(args.audit)),
+        REMNANT_NATIVE_CAPTURE_AUDIT=str(int(args.audit or args.all_ranks)),
         REMNANT_NATIVE_CAPTURE_CONTEXT=str(args.context),
         REMNANT_NATIVE_CAPTURE_CONCURRENCY=str(args.concurrency),
+        REMNANT_NATIVE_CAPTURE_PREFIX=args.prefix_reuse,
         REMNANT_NATIVE_CAPTURE_MEASURE=str(int(args.measure_capture)),
         SGLANG_JIT_DEEPGEMM_PRECOMPILE="0",
     )
@@ -189,16 +197,20 @@ def main():
                     "--dtype", "bfloat16", "--kv-cache-dtype", "fp8_e4m3",
                     "--dsa-decode-backend", "tilelang", "--dsa-prefill-backend", "tilelang",
                     "--reasoning-parser", "glm45", "--tool-call-parser", "glm47"]
+    if args.prefix_reuse == "trajectory":
+        command.remove("--disable-radix-cache")
+        command.append("--enable-cache-report")
     if args.ordinary:
         env.pop("REMNANT_NATIVE_CAPTURE_DIR", None)
-        command.remove("--disable-radix-cache")
+        if args.prefix_reuse == "off":
+            command.remove("--disable-radix-cache")
         command.remove("--disable-overlap-schedule")
         graph = command.index("--cuda-graph-config")
         del command[graph:graph + 2]
     details.update(
         command=command, phase="audit" if args.audit else "ordinary" if args.ordinary else "capture",
         family=args.family, concurrency=args.concurrency, model_revision=revision,
-        measure_capture=args.measure_capture,
+        measure_capture=args.measure_capture, prefix_reuse=args.prefix_reuse, all_ranks=args.all_ranks,
     )
     (args.scratch / "boot.json").write_text(json.dumps(details, indent=2) + "\n")
     os.execve(command[0], command, env)

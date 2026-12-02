@@ -97,6 +97,40 @@ def body(history, prompt, rid, model):
     }
 
 
+def tokenize(endpoint, payload, timeout):
+    response = requests.post(endpoint + "/v1/tokenize", json=payload, timeout=(15, timeout))
+    response.raise_for_status()
+    return response.json()["tokens"]
+
+
+def rendered_tokens(endpoint, request, timeout):
+    fields = ("model", "messages", "tools", "chat_template_kwargs")
+    return tokenize(endpoint, {name: request[name] for name in fields}, timeout)
+
+
+def flush(endpoint, deadline):
+    requests.post(endpoint + "/flush_cache", params={"timeout": 45},
+                  timeout=(15, time_left(60, deadline))).raise_for_status()
+
+
+def fixed_reply(endpoint, request, token, deadline):
+    tokens = rendered_tokens(endpoint, request, time_left(120, deadline))
+    start = time.monotonic()
+    response = requests.post(endpoint + "/generate", json={
+        "input_ids": tokens, "rid": request["rid"], "cache_salt": request["cache_salt"],
+        "sampling_params": {"max_new_tokens": 2, "temperature": 0, "ignore_eos": True,
+                            "logit_bias": {str(token): 1e6}},
+    }, timeout=(15, time_left(600, deadline)))
+    response.raise_for_status()
+    record = response.json()
+    meta = record["meta_info"]
+    if record["output_ids"] != [token, token] or meta["finish_reason"]["type"] != "length":
+        raise ValueError("fixed-continuation probe did not execute the designated decode token")
+    return dict(usage=dict(prompt_tokens=meta["prompt_tokens"], completion_tokens=2),
+                finish="length", fixed_token_id=token, elapsed_s=time.monotonic() - start,
+                first_output_s=None)
+
+
 def prefix_lengths(endpoint, groups, source, model, deadline=None):
     """Compare target-model rendered tokens without persisting conversation material."""
     lengths = {}
@@ -106,11 +140,7 @@ def prefix_lengths(endpoint, groups, source, model, deadline=None):
         previous = []
         for prompt in group:
             rendered = body(source[prompt["row"]], prompt, "token-audit", model)
-            request = {name: rendered[name] for name in
-                       ("model", "messages", "tools", "chat_template_kwargs")}
-            response = requests.post(endpoint + "/v1/tokenize", json=request, timeout=(15, time_left(120, deadline)))
-            response.raise_for_status()
-            tokens = response.json()["tokens"]
+            tokens = rendered_tokens(endpoint, rendered, time_left(120, deadline))
             shared = next((i for i, (left, right) in enumerate(zip(previous, tokens))
                            if left != right), min(len(previous), len(tokens)))
             lengths[(prompt["trajectory"], prompt["turn"])] = (shared, len(tokens))
@@ -199,20 +229,27 @@ def run(args, *, publish=None, deadline=None, groups=None):
     if (boot["model_revision"] != args.model_revision
             or boot["pins"]["sglang"] != args.server_source
             or boot["family"] != args.family
-            or (args.concurrency > boot["concurrency"] if args.stage == "screen"
+            or (args.concurrency > boot["concurrency"] if args.stage in ("screen", "interaction")
                 else args.concurrency != boot["concurrency"])
             or (bool(args.positions) and args.stage == "audit") != (boot["phase"] == "audit")):
         raise ValueError("client settings do not match the pinned server boot")
     if args.positions and boot["phase"] == "ordinary":
         raise ValueError("ordinary boot has the capture observer disabled")
     measured_device = boot.get("measure_capture", False)
-    reference = v4_reference(args.reference) if args.family == "dsv4" and args.stage == "audit" else None
+    prefix_policy = getattr(args, "prefix_reuse", "off")
+    paged = boot.get("prefix_reuse", "off") == "trajectory"
+    if prefix_policy == "trajectory" and not paged:
+        raise ValueError("trajectory reuse needs a server with raw prefix capture enabled")
+    fixed = getattr(args, "fixed_continuation", False)
+    audit_rows = args.stage == "audit" or boot.get("all_ranks", False)
+    numerical_check = args.stage in ("audit", "prefix-check")
+    reference = v4_reference(args.reference) if args.family == "dsv4" and numerical_check else None
     args.archive.mkdir(parents=True, exist_ok=True)
     expected = {
         "model_family": args.family, "model_revision": args.model_revision,
         "server_source": args.server_source, "manifest": hashlib.sha256(manifest_bytes).hexdigest(),
         "quota": args.positions, "stage": args.stage, "concurrency": args.concurrency,
-        "phase": boot["phase"],
+        "phase": boot["phase"], "prefix_reuse": prefix_policy,
         "server_command": boot["command"],
         "flashmla_source": boot["pins"]["flashmla"],
         "devices": [{k: d[k] for k in ("name", "capacity_bytes")} for d in boot["devices"]],
@@ -220,22 +257,30 @@ def run(args, *, publish=None, deadline=None, groups=None):
     }
     if args.stage == "audit" and not args.positions:
         raise ValueError("audit must capture data")
-    requests.post(args.endpoint + "/flush_cache", params={"timeout": 45}, timeout=(15, time_left(60, deadline))).raise_for_status()
+    flush(args.endpoint, deadline)
     torch.set_num_threads(1)
     rendered_lengths = (
         prefix_lengths(args.endpoint, groups, source, args.model, deadline)
-        if args.stage == "performance" else {}
+        if args.stage in ("performance", "prefix-check") else {}
     )
     if measured_device:
         for rank in range(4):
             (args.scratch / f"measurement-{rank}.json").unlink(missing_ok=True)
+    fixed_token = None
+    if fixed:
+        fixed_ids = tokenize(args.endpoint, {"model": args.model, "prompt": " hello",
+                                             "add_special_tokens": False}, time_left(30, deadline))
+        if len(fixed_ids) != 1:
+            raise ValueError("expected a single ordinary V4 continuation token")
+        fixed_token = fixed_ids[0]
     before = file_bytes(args.archive)
     start = time.monotonic()
     publication_failed = Event()
 
     def group_capture(group):
         output = []
-        for prompt in group:
+        namespace = uuid4().hex
+        for index, prompt in enumerate(group):
             if publication_failed.is_set():
                 return output
             if deadline is not None and time.monotonic() >= deadline:
@@ -243,7 +288,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
                 continue
             key = hashlib.sha256(f'{prompt["trajectory"]}:{prompt["turn"]}'.encode()).hexdigest()[:24]
             rid = f"capture{args.positions}-{key}" if args.positions else f"control-{key}"
-            item = dict(prompt, rid=rid, group_size=len(group))
+            item = dict(prompt, rid=rid, group_size=len(group), group_turn_index=index)
             if args.positions:
                 with Archive(args.archive, prompt["trajectory"], writable=True) as archive:
                     previous = archive.receipt(rid, expected)
@@ -252,11 +297,27 @@ def run(args, *, publish=None, deadline=None, groups=None):
                         output.append(dict(previous, resumed=True))
                         continue
             try:
+                if index == getattr(args, "flush_before_turn", None):
+                    marker = args.scratch / "probe-eviction"
+                    marker.touch(exist_ok=False)
+                    try:
+                        flush(args.endpoint, deadline)
+                    finally:
+                        marker.unlink()
+                turn_started = time.monotonic()
                 request_id = f"{rid}-{uuid4().hex}"
-                item.update(generate(
-                    args.endpoint, body(source[prompt["row"]], prompt, request_id, args.model),
-                    time_left(args.timeout, deadline),
-                ))
+                request = body(source[prompt["row"]], prompt, request_id, args.model)
+                if paged:
+                    salt = namespace if prefix_policy == "trajectory" else uuid4().hex
+                    keep = prefix_policy == "trajectory" and index + 1 < len(group)
+                    marker = "more" if keep else "last"
+                    request_id += f"-{salt}-{marker}" + ("-fixed" if fixed else "")
+                    request.update(rid=request_id, cache_salt=salt)
+                if fixed:
+                    item.update(fixed_reply(args.endpoint, request, fixed_token, deadline))
+                else:
+                    item.update(generate(args.endpoint, request, time_left(args.timeout, deadline)))
+                item["cached_tokens"] = (item["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
                 item["capture_request_id"] = request_id
                 tokens = rendered_lengths.get((prompt["trajectory"], prompt["turn"]))
                 if tokens is not None:
@@ -266,7 +327,16 @@ def run(args, *, publish=None, deadline=None, groups=None):
                 item.update(expected)
                 if args.positions:
                     shards = collect(args.scratch / request_id, time_left(args.drain_timeout, deadline))
-                    slots = combine(shards, args.family, args.stage == "audit")
+                    slots = combine(shards, args.family, audit_rows)
+                    if paged:
+                        counts = shards[0]["prefix_counts"]
+                        if not counts or any(shard["prefix_counts"] != counts for shard in shards):
+                            raise ValueError("capture ranks disagree on actual reused and executed tokens")
+                        if counts["prefilled_tokens"] + counts["cached_tokens"] < item["usage"]["prompt_tokens"]:
+                            raise ValueError("capture token counts do not cover the prompt")
+                        if prefix_policy == "off" and counts["cached_tokens"]:
+                            raise ValueError("cold trajectory unexpectedly reused a prefix")
+                        item.update(counts)
                     expected_positions = min(args.positions, item["usage"]["completion_tokens"] - 1)
                     if not 1 <= len(slots) <= args.positions or len(slots) < expected_positions:
                         raise ValueError("incomplete capture quota for a natural reply")
@@ -277,7 +347,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
                         copy_s_max=max(p["copy_wall_seconds"] for p in shards),
                         transient_bytes=sum(p.stat().st_size for p in (args.scratch / request_id).glob("rank-*.pt")),
                     )
-                    if args.stage == "audit":
+                    if numerical_check:
                         item["replay_errors"] = [
                             validate(state, args.family, reference)
                             for layers in slots.values() for state in layers.values()
@@ -286,7 +356,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
                     publication_started = time.monotonic()
                     with Archive(args.archive, prompt["trajectory"], writable=True) as archive:
                         old_size = archive.path.stat().st_size
-                        archive.publish(rid, slots, item, verify=args.stage == "audit")
+                        archive.publish(rid, slots, item, verify=numerical_check)
                     # A failed durable write must stop the run. Continuing could
                     # conceal a published prompt or race a later snapshot.
                     if publish is not None:
@@ -303,8 +373,11 @@ def run(args, *, publish=None, deadline=None, groups=None):
                         (args.scratch / request_id / f"rank-{rank}.pt").unlink()
                     (args.scratch / request_id).rmdir()
                 item["status"] = "complete"
+                item["turn_wall_seconds"] = time.monotonic() - turn_started
             except (ValueError, TimeoutError, requests.RequestException, RuntimeError) as error:
                 item.update(status="failed", error=str(error)[:2000])
+                if paged or args.stage == "screen":
+                    publication_failed.set()
             output.append(item)
         return output
 
@@ -312,30 +385,47 @@ def run(args, *, publish=None, deadline=None, groups=None):
         records = [r for group in pool.map(group_capture, groups) for r in group]
     elapsed = time.monotonic() - start
     device_measurements = []
+    measurement_error = None
     if measured_device:
-        requests.post(
-            args.endpoint + "/flush_cache", params={"timeout": 45},
-            timeout=(15, time_left(60, deadline)),
-        ).raise_for_status()
-        for rank in range(4):
-            path = args.scratch / f"measurement-{rank}.json"
-            if not path.is_file():
-                raise ValueError(f"missing forward measurements for TP rank {rank}")
-            device_measurements.append(json.loads(path.read_text()))
+        try:
+            flush(args.endpoint, deadline)
+            for rank in range(4):
+                path = args.scratch / f"measurement-{rank}.json"
+                device_measurements.append(json.loads(path.read_text()))
+        except (OSError, TimeoutError, ValueError, requests.RequestException) as error:
+            measurement_error = str(error)[:2000]
+    eviction = []
+    if getattr(args, "flush_before_turn", None) is not None and not publication_failed.is_set():
+        eviction = [json.loads((args.scratch / f"eviction-{rank}.json").read_text()) for rank in range(4)]
     completed = [r for r in records if r.get("status") == "complete" or r.get("resumed")]
     measured = [r for r in completed if not r.get("resumed")]
     summary = dict(
         settings=expected, wall_seconds=elapsed, requested=sum(map(len, groups)), completed=len(completed),
-        device_measurements=device_measurements, server_concurrency=boot["concurrency"],
+        device_measurements=device_measurements, measurement_error=measurement_error, eviction=eviction,
+        server_concurrency=boot["concurrency"],
         measured=len(measured), prompts_per_second=len(measured) / elapsed,
         gpu_seconds_per_prompt=None if not measured else 4 * elapsed / len(measured),
         durable_bytes=file_bytes(args.archive) - before, requests=records,
         copied_bytes=sum(r.get("copied_bytes", 0) for r in measured),
         population=manifest.get("population"),
         durable_mib_per_measured_prompt=None if not measured else (file_bytes(args.archive) - before) / len(measured) / 2**20,
-        projected_100k_days_independent=None if not measured else elapsed / len(measured) * 100_000 / 86400,
-        projected_100k_tib_independent=None if not measured else (file_bytes(args.archive) - before) / len(measured) * 100_000 / 2**40,
+        projected_100k_days_independent=None if not measured or prefix_policy != "off" else elapsed / len(measured) * 100_000 / 86400,
+        projected_100k_tib_independent=None if not measured or prefix_policy != "off" else (file_bytes(args.archive) - before) / len(measured) * 100_000 / 2**40,
         transient_bytes_written=sum(r.get("transient_bytes", 0) for r in measured),
+        by_turn={
+            ("first" if first else "later"): {
+                "requests": len(selected),
+                "elapsed_request_seconds": sum(r["turn_wall_seconds"] for r in selected),
+                "prefilled_tokens": sum(r.get("prefilled_tokens", r["usage"]["prompt_tokens"] - r["cached_tokens"])
+                                        for r in selected),
+                "cached_tokens": sum(r["cached_tokens"] for r in selected),
+                "completion_tokens": sum(r["usage"]["completion_tokens"] for r in selected),
+                "archive_growth_bytes": sum(r.get("archive_growth_bytes", 0) for r in selected),
+                "publication_seconds": sum(r.get("publication_seconds", 0) for r in selected),
+            }
+            for first in (True, False)
+            for selected in [[r for r in measured if (r["group_turn_index"] == 0) == first]]
+        },
         by_group_size={
             str(size): {
                 "requests": sum(r["group_size"] == size for r in measured),
@@ -352,7 +442,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
         json.dump(summary, stream, indent=2, allow_nan=False)
         stream.write("\n")
     print(json.dumps({key: val for key, val in summary.items() if key != "requests"}), flush=True)
-    if len(completed) != summary["requested"]:
+    if len(completed) != summary["requested"] or measurement_error:
         return False
     return True
 

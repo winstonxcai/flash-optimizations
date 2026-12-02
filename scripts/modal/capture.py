@@ -183,13 +183,16 @@ def engineering_groups(manifest, group_size, group_count):
     return [groups[i * (len(groups) - 1) // (group_count - 1)] for i in range(group_count)]
 
 
-def screen_point(summary, concurrency):
+def screen_point(summary, concurrency, expected_prompts=64):
     ranks = summary["device_measurements"]
-    if len(ranks) != 4 or any(r["rank"] != i for i, r in enumerate(ranks)):
-        raise ValueError("missing one or more TP ranks from capture screen")
+    if summary.get("measurement_error") or len(ranks) != 4 or any(r["rank"] != i for i, r in enumerate(ranks)):
+        return dict(concurrency=concurrency, passed=False,
+                    measurement_error=summary.get("measurement_error") or "missing TP ranks")
     peak = min(r["peak_active_requests"] for r in ranks)
     headroom = min(r["minimum_sampled_free_bytes"] for r in ranks)
-    completed = summary["completed"] == summary["requested"] == summary["measured"]
+    rate = summary["prompts_per_second"]
+    completed = (summary["completed"] == summary["requested"] == summary["measured"] == expected_prompts
+                 and math.isfinite(rate) and rate > 0)
     passed = completed and peak >= concurrency and headroom >= 2 << 30
     passed = passed and not any(r["retractions"] for r in ranks)
     return dict(
@@ -202,7 +205,13 @@ def screen_point(summary, concurrency):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     stages = parser.add_subparsers(dest="stage", required=True)
-    for stage in ("prepare", "audit", "performance", "full", "screen"):
+    compare = stages.add_parser("compare-hardware", allow_abbrev=False)
+    for gpu in ("h100", "h200"):
+        compare.add_argument(f"--{gpu}", type=Path, required=True)
+        compare.add_argument(f"--{gpu}-performance", type=Path, required=True)
+        compare.add_argument(f"--{gpu}-usd-per-hour", type=float, required=True,
+                             help="Measured or quoted allocation rate including CPU and RAM")
+    for stage in ("prepare", "audit", "performance", "full", "screen", "prefix-check", "interaction"):
         cmd = stages.add_parser(stage, allow_abbrev=False)
         cmd.add_argument("--model", choices=GPUS, default="dsv4")
         if stage == "prepare":
@@ -215,6 +224,14 @@ def parse_args(argv=None):
         cmd.add_argument("--concurrency", type=int, default=CONCURRENCY)
         if stage == "screen":
             cmd.add_argument("--ladder", type=concurrency_ladder)
+        if stage in ("audit", "performance", "full"):
+            cmd.add_argument("--prefix-reuse", choices=("off", "trajectory"), default="off")
+        if stage == "interaction":
+            cmd.add_argument("--common-concurrency", type=int, choices=(4, 8), default=8)
+            cmd.add_argument("--screen-id", required=True, type=checked_id)
+            cmd.add_argument("--prefix-check-id", required=True, type=checked_id)
+        if stage in ("audit", "performance", "full"):
+            cmd.add_argument("--interaction-id", type=checked_id)
         cmd.add_argument("--cohort-sha256", default=COHORT, type=checked_hash)
         cmd.add_argument("--run-id", required=True, type=checked_id)
         cmd.add_argument("--timeout-minutes", type=int, default=30 if stage == "audit" else None,
@@ -227,16 +244,29 @@ def parse_args(argv=None):
             cmd.add_argument("--replace-trajectory", action="append", default=[],
                              metavar="MAIN=RESERVE", help="Apply the same frozen reserve swap to both models")
     args = parser.parse_args(argv)
+    if args.stage == "compare-hardware":
+        if any(not math.isfinite(rate) or rate <= 0 for rate in (args.h100_usd_per_hour, args.h200_usd_per_hour)):
+            parser.error("allocation rates must be finite and positive")
+        return args
     if args.stage != "prepare":
+        args.prefix_reuse = ("trajectory" if args.stage in ("interaction", "prefix-check")
+                             else getattr(args, "prefix_reuse", "off"))
+        if args.prefix_reuse == "trajectory" and args.stage in ("audit", "performance", "full") and not args.interaction_id:
+            parser.error("trajectory qualification needs --interaction-id")
+        if args.stage == "prefix-check" and (args.gpu == "h200" or args.concurrency != 2):
+            parser.error("prefix-check uses H100 at C2")
+        if args.stage == "interaction" and args.concurrency < args.common_concurrency:
+            parser.error("--concurrency must cover --common-concurrency")
         if not 1 <= args.concurrency <= 32:
             parser.error("--concurrency must be between 1 and 32")
-        if args.model == "glm53" and (args.gpu or args.concurrency != CONCURRENCY or args.stage == "screen"):
+        if args.model == "glm53" and (args.gpu or args.concurrency != CONCURRENCY or args.stage in ("screen", "prefix-check", "interaction")
+                                      or args.prefix_reuse != "off"):
             parser.error("custom hardware and concurrency are qualified separately for V4")
         args.gpu = args.gpu or ("h100" if args.model == "dsv4" else "h200")
         if args.stage == "screen":
             args.ladder = args.ladder or ((4, 8) if args.gpu == "h100" else (8, 16, 24, 32))
             args.concurrency = args.ladder[-1]
-        maximum = 30 if args.stage == "audit" else 24 * 60
+        maximum = 30 if args.stage in ("audit", "prefix-check") else 24 * 60
         if not 2 <= args.timeout_minutes <= maximum:
             parser.error(f"{args.stage} requires 2–{maximum} minutes")
     return args
@@ -445,7 +475,208 @@ def check_gate(root, identity, stage):
     return evidence
 
 
+def comparable_source(evidence, identity):
+    keys = ("model", "model_details", "image_id", "image_source_manifest", "cohort",
+            "parquet", "context", "memory_fraction")
+    if any(evidence["identity"][key] != identity[key] for key in keys):
+        raise ValueError("engineering evidence comes from a different image, workload or server configuration")
+
+
+def interaction_screen(args, identity):
+    record = read_json(run_root(args, "screen", args.screen_id) / "latest.json")
+    comparable_source(record, identity)
+    if record["status"] != "complete" or record["identity"]["gpu"] != identity["gpu"]:
+        raise ValueError("interaction requires a completed screen on its own hardware")
+    valid = {
+        p["concurrency"]: p["verified_prompts_per_hour"] for p in record["points"]
+        if p["passed"] and p["concurrency"] <= args.concurrency
+    }
+    if args.common_concurrency not in valid:
+        raise ValueError("the common concurrency must pass the single-turn screen first")
+    return sorted(valid, key=lambda c: (-valid[c], c))
+
+
+def verify_archives(publisher, summary, *, allow_preserved=False):
+    from training.data.capture_archive import Archive, LAYERS
+
+    records, snapshots = publisher.recover()
+    selected = {item["rid"] for item in summary["requests"]}
+    if not (selected <= records.keys() if allow_preserved else selected == records.keys()):
+        raise ValueError("durable receipts differ from the selected requests")
+    for snapshot in snapshots:
+        receipt_name = snapshot.name.split("-", 1)[0] + ".json"
+        published = read_json(publisher.receipts / receipt_name)["prompts"]
+        item = next(iter(published.values()))
+        with Archive(publisher.snapshots, item["trajectory"], snapshot=snapshot) as store:
+            for rid in selected.intersection(published):
+                layers = store.read(rid)
+                family = item["model_family"]
+                if not layers or any(set(sample) != set(LAYERS[family]) or any(
+                    record["q"].shape[0] != 64 or record["output"].shape[0] != 64
+                    for record in sample.values()
+                ) for sample in layers.values()):
+                    raise ValueError(f"incomplete durable layer or head coverage for {rid}")
+    return records, snapshots
+
+
+def check_prefix_replay(root, summaries):
+    import torch
+    from training.data.capture_archive import Archive, compare_bytes
+
+    warm = summaries["warm"]["requests"]
+    cold = summaries["cold"]["requests"]
+    forced_miss = summaries["eviction"]["requests"]
+    if (any(r["cached_tokens"] for r in cold) or warm[0]["cached_tokens"]
+            or any(not r["cached_tokens"] for r in warm[1:])
+            or sum(r["prefilled_tokens"] for r in warm) >= sum(r["prefilled_tokens"] for r in cold)):
+        raise ValueError("warm replay did not exercise prefix reuse across all later turns")
+    eviction = summaries["eviction"]["eviction"]
+    if (len(eviction) != 4 or any(r["native_evicted_tokens"] <= 0 or r["raw_bytes_after"] != 0 for r in eviction)
+            or not forced_miss[1]["cached_tokens"] or forced_miss[2]["cached_tokens"]):
+        raise ValueError("Native eviction did not release raw pages and force the expected cold third turn")
+    if not any(r["cached_tokens"] for r in summaries["natural"]["requests"][1:]):
+        raise ValueError("natural replies did not exercise the trajectory sampler with reuse")
+    for name, items in (("warm", warm), ("eviction", forced_miss)):
+        with Archive(root / "cold/snapshots", cold[0]["trajectory"],
+                     snapshot=next((root / "cold/snapshots").glob("*.sqlite3"))) as reference, Archive(
+            root / name / "snapshots", items[0]["trajectory"],
+            snapshot=next((root / name / "snapshots").glob("*.sqlite3")),
+        ) as trial:
+            for expected, measured in zip(cold, items, strict=True):
+                if (expected["rid"] != measured["rid"] or expected["usage"] != measured["usage"]
+                        or expected["fixed_token_id"] != measured["fixed_token_id"]):
+                    raise ValueError("fixed replay workload changed between prefix trials")
+                left, right = reference.read(expected["rid"])[0], trial.read(measured["rid"])[0]
+                for layer, a in left.items():
+                    b = right[layer]
+                    ai = a["logical"].argsort(stable=True)
+                    bi = b["logical"].argsort(stable=True)
+                    if a["position"] != b["position"] or any(
+                        not compare_bytes(a[field][ai], b[field][bi])
+                        for field in ("logical", "raw", "native", "frequencies")
+                    ):
+                        raise ValueError(f"raw or Native row mismatch for {expected['rid']}, C4 layer {layer}")
+                    torch.testing.assert_close(a["output"].float(), b["output"].float(), atol=0.02, rtol=0.02)
+
+
+def project_capture(summary, first_count=None, later_count=None):
+    if first_count is None and later_count is None:
+        population = summary.get("population")
+        if not population or population["trajectories"] + population["later_turns"] != population["prompts"]:
+            raise ValueError("projection requires frozen first/later population counts")
+        first_count, later_count = population["trajectories"], population["later_turns"]
+    by_turn = summary["by_turn"]
+    modeled = 0.0
+    observed = 0.0
+    predicted_bytes = 0.0
+    for label, population in (("first", first_count), ("later", later_count)):
+        measured = by_turn[label]
+        if not measured["requests"] or not measured["elapsed_request_seconds"] > 0:
+            raise ValueError("projection requires measured first and later turns")
+        observed += measured["elapsed_request_seconds"]
+        modeled += population * measured["elapsed_request_seconds"] / measured["requests"]
+        predicted_bytes += population * measured["archive_growth_bytes"] / measured["requests"]
+    occupancy = observed / summary["wall_seconds"]
+    return dict(projected_worker_hours=modeled / occupancy / 3600,
+                projected_gpu_days=4 * modeled / occupancy / 86400,
+                projected_tib=predicted_bytes / 2**40, mean_client_occupancy=occupancy,
+                by_turn=by_turn)
+
+
+def qualify_interaction(root, attempt, identity, args, record, summaries):
+    common = args.common_concurrency
+    points = {p["trial"]: p for p in record["points"] if p["passed"]}
+    if any(f"{label}-c{common}" not in points for label in ("cold", "warm")):
+        raise ValueError("cold and warm points must both pass at the common concurrency")
+    cold = summaries[f"cold-c{common}"]
+    warm = summaries[f"warm-c{common}"]
+    cold_later, warm_later = (t["by_turn"]["later"] for t in (cold, warm))
+    if (cold_later["cached_tokens"] or not warm_later["cached_tokens"]
+            or warm["by_turn"]["first"]["cached_tokens"]
+            or warm_later["prefilled_tokens"] >= cold_later["prefilled_tokens"]):
+        raise ValueError("paired comparison did not demonstrate reduced later-turn prefill")
+    choice = max((p for p in points.values() if p["prefix_reuse"] == "trajectory"),
+                 key=lambda p: (p["verified_prompts_per_hour"], -p["concurrency"]))
+    selected = summaries[choice["trial"]]
+    # Compare the observed work at each paired point even when natural replies diverge.
+    work_changes = sum(
+        (a["usage"]["completion_tokens"], a["finish"], a["reply_sha256"]) !=
+        (b["usage"]["completion_tokens"], b["finish"], b["reply_sha256"])
+        for a, b in zip(cold["requests"], warm["requests"], strict=True)
+    )
+    if any((a["rid"], a["usage"]["prompt_tokens"]) != (b["rid"], b["usage"]["prompt_tokens"])
+           for a, b in zip(cold["requests"], warm["requests"], strict=True)):
+        raise ValueError("paired cold and warm workloads differ")
+    evidence = dict(
+        stage="interaction", passed=True, identity=identity, attempt=attempt,
+        run_id=args.run_id, prefix_check_id=args.prefix_check_id, screen_id=args.screen_id, selected=choice,
+        common_concurrency=common, startup_s=choice["startup_s"],
+        cold=points[f"cold-c{common}"], warm=points[f"warm-c{common}"],
+        common_turn_metrics={"cold": cold["by_turn"], "warm": warm["by_turn"]},
+        common_changed_replies=work_changes,
+        projection=project_capture(selected),
+    )
+    write_json(root / "qualified.json", evidence)
+
+
+def compare_hardware(h100, h200, h100_performance, h200_performance, h100_hourly, h200_hourly):
+    comparable_source(h100, h200["identity"])
+    if (h100["common_concurrency"] != h200["common_concurrency"]
+            or h100["prefix_check_id"] != h200["prefix_check_id"]):
+        raise ValueError("hardware comparisons require a common load and prefix check")
+    comparison = {}
+    for name, gpu, result, performance, hourly in (
+        ("h100", "H100!:4", h100, h100_performance, h100_hourly),
+        ("h200", "H200:4", h200, h200_performance, h200_hourly),
+    ):
+        if result["stage"] != "interaction" or not result["passed"] or result["identity"]["gpu"] != gpu:
+            raise ValueError(f"expected passing {name} interaction evidence")
+        comparable_source(performance, result["identity"])
+        finalist = performance["identity"]
+        if (performance["stage"] != "performance" or not performance["passed"]
+                or not performance["comparison"]["performance_gate"]
+                or finalist["interaction_id"] != result["run_id"] or finalist["gpu"] != gpu
+                or finalist["prefix_reuse"] != "trajectory"
+                or finalist["concurrency"] != result["selected"]["concurrency"]):
+            raise ValueError(f"{name} is missing matching throughput qualification")
+        projection = result["projection"]
+        hours = projection["projected_worker_hours"]
+        # The nominal projection amortizes one startup. A multi-allocation
+        # rollout adds one boot and a cold partial trajectory per restart.
+        total_hours = hours + result["startup_s"] / 3600
+        point = result["selected"]
+        comparison[name] = dict(
+            concurrency=point["concurrency"], common_concurrency=result["common_concurrency"],
+            common_cold_prompts_per_hour=result["cold"]["verified_prompts_per_hour"],
+            common_warm_prompts_per_hour=result["warm"]["verified_prompts_per_hour"],
+            verified_prompts_per_hour=point["verified_prompts_per_hour"],
+            minimum_sampled_free_gib=point["minimum_sampled_free_bytes"] / 2**30,
+            projected_elapsed_days_100k=total_hours / 24, projected_compute_usd_100k=total_hours * hourly,
+            projected_compute_usd_per_1000=total_hours * hourly / 100,
+            startup_s=result["startup_s"], hourly_rate=hourly, projection=projection,
+            throughput_qualification=performance["comparison"],
+            common_turn_metrics=result["common_turn_metrics"],
+        )
+    return comparison
+
+
 def check_prior(args, identity):
+    if args.stage == "interaction":
+        interaction_screen(args, identity)
+        cohort = INPUTS / args.cohort_sha256 / "cohort.json"
+        if not read_json(cohort).get("population"):
+            raise ValueError("interaction requires the frozen top-100K population metadata")
+        prefix = read_json(run_root(args, "prefix-check", args.prefix_check_id) / "qualified.json")
+        comparable_source(prefix, identity)
+        if (prefix["stage"] != "prefix-check" or prefix["passed"] is not True
+                or prefix["identity"]["gpu"] != "H100!:4"):
+            raise ValueError("interaction requires the independent H100 prefix check")
+    if getattr(args, "interaction_id", None):
+        evidence = read_json(run_root(args, "interaction", args.interaction_id) / "qualified.json")
+        comparable_source(evidence, identity)
+        if (not evidence["passed"] or evidence["identity"]["gpu"] != identity["gpu"]
+                or evidence["selected"]["concurrency"] != identity["concurrency"]):
+            raise ValueError("trajectory qualification must match the passing interaction finalist")
     if args.stage in ("performance", "full"):
         check_gate(run_root(args, "audit", args.audit_id), identity, "audit")
     if args.stage == "full":
@@ -531,7 +762,8 @@ def audit_archive(args, identity, volume):
     return evidence
 
 
-def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, deadline, groups, concurrency):
+def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, deadline, groups, concurrency,
+              *, prefix_reuse=None, fixed_continuation=False, flush_before_turn=None):
     from training.data.run_capture import run
 
     boot_record = read_json(boot / "boot.json")
@@ -541,10 +773,12 @@ def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, de
         stage=args.stage, positions=quota, cohort=cohort, parquet=parquet, archive=archive,
         scratch=boot, summary=output, reference=REPO / ORACLE, concurrency=concurrency,
         timeout=600, drain_timeout=120,
+        prefix_reuse=args.prefix_reuse if prefix_reuse is None else prefix_reuse,
+        fixed_continuation=fixed_continuation, flush_before_turn=flush_before_turn,
     )
     if not run(trial, publish=None if publisher is None else publisher.publish,
                deadline=deadline, groups=groups):
-        if args.stage != "screen":
+        if args.stage not in ("screen", "interaction"):
             raise RuntimeError(f"incomplete {output.stem}; inspect {output.name}")
     return read_json(output)
 
@@ -568,6 +802,39 @@ def gpu_worker(args, identity, results, locks):
         locks.pop(lock_key, None)
 
 
+def capture_profiles(args, identity):
+    concurrency = args.concurrency
+    if args.stage == "screen":
+        return [("screen", concurrency, [(f"c{c}", c, 1, {}) for c in args.ladder])]
+    if args.stage == "prefix-check":
+        return [("prefix-check", 2, [
+            ("cold", 2, 1, dict(prefix_reuse="off", fixed_continuation=True)),
+            ("warm", 2, 1, dict(fixed_continuation=True)),
+            ("eviction", 2, 1, dict(fixed_continuation=True, flush_before_turn=2)),
+            ("natural", 2, 1, {}),
+        ])]
+    if args.stage == "interaction":
+        common = args.common_concurrency
+        profiles = [("interaction-common", common, [
+            (f"cold-c{common}", common, 1, dict(prefix_reuse="off")),
+            (f"warm-c{common}", common, 1, {}),
+        ])]
+        screened = interaction_screen(args, identity)
+        best = screened[0]
+        if best != common:
+            fallbacks = sorted((c for c in screened if common < c < best), reverse=True)
+            profiles.extend((f"interaction-c{c}", c, [(f"warm-c{c}", c, 1, {})])
+                            for c in [best, *fallbacks])
+        return profiles
+    if args.stage == "performance":
+        return [
+            ("ordinary", concurrency, [("ordinary", concurrency, 0, {})]),
+            ("capture", concurrency, [(f"performance-{q}", concurrency, q, {}) for q in (0, 1, 4)]),
+        ]
+    ceiling = 2 if args.stage == "audit" else concurrency
+    return [(args.stage, ceiling, [(args.stage, ceiling, 1, {})])]
+
+
 def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, results):
     check_run(args, identity)
     if args.stage == "full" and args.resume:
@@ -583,6 +850,13 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
     )
     if args.stage == "screen":
         groups = engineering_groups(read_json(cohort), 1, 64)
+    if args.stage in ("prefix-check", "interaction"):
+        manifest = read_json(cohort)
+        if args.stage == "interaction" and not manifest.get("population"):
+            raise ValueError("interaction requires the frozen top-100K population metadata")
+        groups = engineering_groups(manifest, 4, 32)
+        if args.stage == "prefix-check":
+            groups = [groups[len(groups) // 2]]
     record = dict(
         identity=identity, attempt=attempt_name, stage=args.stage, replacements=replacements,
         status="running", started_ns=time.time_ns(), timeout_s=args.timeout_minutes * 60,
@@ -601,6 +875,8 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                     or any(k not in replacements and v in replacements.values()
                            for k, v in peer["replacements"].items())):
                 raise ValueError("paired model has a different cohort or conflicting reserve assignments")
+    if args.stage == "interaction":
+        record.update(screen_id=args.screen_id, prefix_check_id=args.prefix_check_id)
     if previous is None:
         root.mkdir(parents=True, exist_ok=False)
     attempt.mkdir()
@@ -610,17 +886,18 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
         with tempfile.TemporaryDirectory(prefix="remnant-capture-") as tmp:
             scratch = Path(tmp)
             comparison = None
-            profiles = (("ordinary", (0,)), ("capture", (0, 1, 4))) if args.stage == "performance" else (
-                (args.stage, (1,)),
-            )
             summaries = {}
-            for mode, quotas in profiles:
+            for mode, concurrency, points in capture_profiles(args, identity):
+                decision = None
                 boot = scratch / (mode + "-ranks")
                 env = {**os.environ, "PORT": str(PORT)}
                 flags = {"ordinary": ["--ordinary"], "audit": ["--audit"]}.get(mode, [])
-                concurrency = 2 if mode == "audit" else args.concurrency
-                if args.stage == "screen":
+                if args.stage in ("screen", "interaction"):
                     flags.append("--measure-capture")
+                if args.stage == "prefix-check":
+                    flags.append("--all-ranks")
+                if args.prefix_reuse == "trajectory" or args.stage == "prefix-check":
+                    flags.extend(["--prefix-reuse", "trajectory"])
                 command = [
                     "bash", str(REPO / "scripts/local/capture-latent.sh"), "native-server",
                     "--family", args.model, "--checkpoint", str(checkpoint), "--scratch", str(boot),
@@ -643,16 +920,7 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                         if len(devices) != 4 or any(expected_gpu not in gpu["name"] for gpu in devices):
                             raise ValueError(f"allocated GPU type differs from run identity: {devices}")
                         record[f"{mode}_startup_s"] = time.monotonic() - launch
-                        points = [(point, 1) for point in args.ladder] if mode == "screen" else [
-                            (concurrency, quota) for quota in quotas
-                        ]
-                        for client_concurrency, quota in points:
-                            if mode == "screen":
-                                name = f"c{client_concurrency}"
-                            elif args.stage == "performance" and mode != "ordinary":
-                                name = f"performance-{quota}"
-                            else:
-                                name = mode
+                        for name, client_concurrency, quota, options in points:
                             publisher = PublishedArchives(root / name, results.commit) if quota else None
                             archive = scratch / name
                             if publisher is not None and previous is not None:
@@ -660,12 +928,20 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                                 publisher.prune_unreferenced(active)
                             summary = summaries[name] = run_trial(
                                 args, parquet, cohort, boot, attempt / f"{name}.json",
-                                quota, publisher, archive, deadline, groups, client_concurrency,
+                                quota, publisher, archive, deadline, groups, client_concurrency, **options,
                             )
-                            if mode == "screen":
-                                decision = screen_point(summary, client_concurrency)
+                            if args.stage in ("screen", "interaction"):
+                                decision = screen_point(summary, client_concurrency, sum(map(len, groups)))
+                                if decision["passed"]:
+                                    try:
+                                        verify_archives(publisher, summary)
+                                    except (OSError, ValueError, RuntimeError) as error:
+                                        decision.update(passed=False, archive_error=str(error))
+                                decision.update(trial=name, server_concurrency=summary["server_concurrency"],
+                                                prefix_reuse=summary["settings"]["prefix_reuse"],
+                                                startup_s=record[f"{mode}_startup_s"])
                                 record.setdefault("points", []).append(decision)
-                                write_json(attempt / "screen.json", record["points"])
+                                write_json(attempt / f"{mode}.json", record["points"])
                                 results.commit()
                                 if not decision["passed"]:
                                     break
@@ -673,11 +949,23 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                     if log.is_file():
                         shutil.copyfile(log, attempt / log.name)
                     # Preserve raw audit evidence if the client rejected a prompt.
-                    rank_pattern = "*/rank-*.*" if args.stage == "audit" else "*/rank-*.json"
+                    rank_pattern = "*/rank-*.*" if args.stage in ("audit", "prefix-check") else "*/rank-*.json"
                     for report in boot.glob(rank_pattern):
                         target = attempt / "rank-failures" / report.parent.name
                         target.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(report, target / report.name)
+                if args.stage == "interaction" and decision is not None:
+                    if (decision.get("measurement_error") or decision.get("archive_error")
+                            or (mode == "interaction-common" and not decision["passed"])
+                            or (mode != "interaction-common" and decision["passed"])):
+                        break
+            if args.stage == "prefix-check":
+                check_prefix_replay(root, summaries)
+                write_json(root / "qualified.json", dict(
+                    stage="prefix-check", passed=True, identity=identity, attempt=attempt_name,
+                ))
+            if args.stage == "interaction":
+                qualify_interaction(root, attempt_name, identity, args, record, summaries)
             if args.stage == "performance":
                 comparison = check_outputs(*(summaries[name] for name in (
                     "ordinary", "performance-0", "performance-1", "performance-4",
@@ -718,7 +1006,8 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
 
 
 def verify_full(root, summary, record):
-    durable, snapshots = PublishedArchives(root / "full", None).recover()
+    publisher = PublishedArchives(root / "full", None)
+    durable, snapshots = verify_archives(publisher, summary, allow_preserved=True)
     expected = {item["rid"]: item for item in summary["requests"]}
     if len(expected) != 500 or any(rid not in durable for rid in expected):
         raise ValueError("expected 500 verified durable captures in the selected cohort")
@@ -737,6 +1026,9 @@ def verify_full(root, summary, record):
     durable_bytes = sum(p.stat().st_size for p in selected_snapshots)
     fresh = summary["measured"]
     measured = summary["wall_seconds"]
+    reuse = summary["settings"]["prefix_reuse"] == "trajectory"
+    if reuse and fresh == 500:
+        record["trajectory_projection_100k"] = project_capture(summary)
     gpu_days = summary["projected_100k_days_independent"]
     record.update(
         usable_prompts=len(expected), failed_prompts=summary["requested"] - summary["completed"],
@@ -744,7 +1036,7 @@ def verify_full(root, summary, record):
         fresh_prompts=fresh, resumed_prompts=summary["completed"] - fresh,
         measured_gpu_seconds_per_prompt=summary["gpu_seconds_per_prompt"],
         measured_prompts_per_second=summary["prompts_per_second"],
-        independent_100k_gpu_days=gpu_days * 4 if fresh == 500 else None,
+        independent_100k_gpu_days=gpu_days * 4 if fresh == 500 and not reuse else None,
         independent_100k_tib=durable_bytes / len(expected) * 100_000 / 2**40,
         replay_seconds=measured, retries=0, by_group_size=summary["by_group_size"],
     )
@@ -806,7 +1098,7 @@ def submit(args, context):
                 image=image, volumes={str(RESULTS): results}, timeout=600, cpu=4, memory=8192, retries=0,
             )(audit_archive)
         check_cpu = app.function(
-            image=image, volumes={str(RESULTS): results.read_only()},
+            image=image, volumes={str(RESULTS): results.read_only(), str(INPUTS): inputs.read_only()},
             timeout=60, cpu=1, memory=512, retries=0,
         )(check_run)
 
@@ -820,6 +1112,8 @@ def submit(args, context):
             identity = dict(
                 result, parquet=DATASET_SHA256, gpu=gpu_type, concurrency=args.concurrency,
                 context=CONTEXT, memory_fraction=MEMORY_FRACTION[args.model],
+                prefix_reuse=args.prefix_reuse,
+                interaction_id=getattr(args, "interaction_id", None),
             )
             check_cpu.remote(args, identity)
             result = gpu.remote(args, identity, results, locks)
@@ -834,6 +1128,14 @@ def main(argv=None):
         check_image()
         return
     args = parse_args(argv)
+    if args.stage == "compare-hardware":
+        h100, h200 = read_json(args.h100), read_json(args.h200)
+        result = compare_hardware(
+            h100, h200, read_json(args.h100_performance), read_json(args.h200_performance),
+            args.h100_usd_per_hour, args.h200_usd_per_hour,
+        )
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
     from scripts.build_lock import acquire, release
 
     acquire(REPO)
