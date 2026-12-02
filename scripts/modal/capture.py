@@ -724,7 +724,7 @@ def submit(args, context):
         locks = modal.Dict.from_name(RUN_LOCKS, create_if_missing=True)
         gpu = app.function(
             image=image, volumes={**mounts, str(RESULTS): results}, gpu=GPUS[args.model],
-            cpu=CPU_CORES, memory=MEMORY_MIB, ephemeral_disk=65536,
+            cpu=CPU_CORES, memory=MEMORY_MIB,
             timeout=args.timeout_minutes * 60, max_containers=1, retries=0,
         )(gpu_worker)
         if args.stage == "audit":
