@@ -79,10 +79,12 @@ def prepare(args):
             raise ValueError("the first capture implementation requires SM90 GPUs")
         free, total = torch.cuda.mem_get_info(device)
         name = torch.cuda.get_device_name(device)
-        if args.family == "dsv4" and ("H100" not in name or total < 75 * 2**30):
-            raise ValueError(f"V4 pilot expects 80 GB H100 hardware, found {name}")
-        if not (REPO / ".git").exists() and args.family == "glm53" and "H200" not in name:
-            raise ValueError(f"GLM Modal pilot expects H200 hardware, found {name}")
+        expected = args.gpu or ("h100" if args.family == "dsv4" else None)
+        if expected is None and not (REPO / ".git").exists():
+            expected = "h200"
+        if expected and (expected.upper() not in name
+                         or total < (75 if expected == "h100" else 130) * 2**30):
+            raise ValueError(f"expected {expected.upper()} capture hardware, found {name}, {total} bytes")
         devices.append(dict(name=name, free_bytes=free, capacity_bytes=total))
     # Conservative bound for the audited all-rank path. Default capacity grows
     # with active requests only and is reserved by lowering the serving pool.
@@ -141,6 +143,8 @@ def main():
     parser.add_argument("--context", type=int, default=163840)
     parser.add_argument("--memory-fraction", type=float, default=0.86)
     parser.add_argument("--concurrency", type=int, default=2)
+    parser.add_argument("--gpu", choices=("h100", "h200"))
+    parser.add_argument("--measure-capture", action="store_true")
     parser.add_argument("--port", type=int, default=30312)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--audit", action="store_true")
@@ -165,6 +169,7 @@ def main():
         REMNANT_NATIVE_CAPTURE_AUDIT=str(int(args.audit)),
         REMNANT_NATIVE_CAPTURE_CONTEXT=str(args.context),
         REMNANT_NATIVE_CAPTURE_CONCURRENCY=str(args.concurrency),
+        REMNANT_NATIVE_CAPTURE_MEASURE=str(int(args.measure_capture)),
         SGLANG_JIT_DEEPGEMM_PRECOMPILE="0",
     )
     command = [
@@ -193,6 +198,7 @@ def main():
     details.update(
         command=command, phase="audit" if args.audit else "ordinary" if args.ordinary else "capture",
         family=args.family, concurrency=args.concurrency, model_revision=revision,
+        measure_capture=args.measure_capture,
     )
     (args.scratch / "boot.json").write_text(json.dumps(details, indent=2) + "\n")
     os.execve(command[0], command, env)

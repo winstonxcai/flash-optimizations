@@ -162,10 +162,47 @@ def check_image():
     v4_reference(REPO / ORACLE)
 
 
+def concurrency_ladder(value):
+    try:
+        points = tuple(map(int, value.split(",")))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("use a comma-separated concurrency ladder") from error
+    if not points or points != tuple(sorted(set(points))) or not 1 <= points[0] <= points[-1] <= 32:
+        raise argparse.ArgumentTypeError("concurrency ladder must increase within 1..32")
+    return points
+
+
+def engineering_groups(manifest, group_size, group_count):
+    groups = sorted(
+        (g for g in manifest["splits"]["train"]["main"] if len(g) == group_size),
+        key=lambda g: (max(p["tokens"] for p in g), g[0]["trajectory"], g[0]["turn"]),
+    )
+    if not 2 <= group_count <= len(groups):
+        raise ValueError("insufficient distinct frozen training trajectories")
+    # Evenly spaced ranks include both endpoints and sample all length quartiles.
+    return [groups[i * (len(groups) - 1) // (group_count - 1)] for i in range(group_count)]
+
+
+def screen_point(summary, concurrency):
+    ranks = summary["device_measurements"]
+    if len(ranks) != 4 or any(r["rank"] != i for i, r in enumerate(ranks)):
+        raise ValueError("missing one or more TP ranks from capture screen")
+    peak = min(r["peak_active_requests"] for r in ranks)
+    headroom = min(r["minimum_sampled_free_bytes"] for r in ranks)
+    completed = summary["completed"] == summary["requested"] == summary["measured"]
+    passed = completed and peak >= concurrency and headroom >= 2 << 30
+    passed = passed and not any(r["retractions"] for r in ranks)
+    return dict(
+        concurrency=concurrency, peak_active_requests=peak, minimum_sampled_free_bytes=headroom,
+        verified_prompts_per_hour=3600 * summary["prompts_per_second"] if completed else None,
+        passed=passed,
+    )
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     stages = parser.add_subparsers(dest="stage", required=True)
-    for stage in ("prepare", "audit", "performance", "full"):
+    for stage in ("prepare", "audit", "performance", "full", "screen"):
         cmd = stages.add_parser(stage, allow_abbrev=False)
         cmd.add_argument("--model", choices=GPUS, default="dsv4")
         if stage == "prepare":
@@ -174,6 +211,10 @@ def parse_args(argv=None):
             source.add_argument("--download-parquet", action="store_true")
             cmd.add_argument("--cohort", type=Path, required=True)
             continue
+        cmd.add_argument("--gpu", choices=("h100", "h200"))
+        cmd.add_argument("--concurrency", type=int, default=CONCURRENCY)
+        if stage == "screen":
+            cmd.add_argument("--ladder", type=concurrency_ladder)
         cmd.add_argument("--cohort-sha256", default=COHORT, type=checked_hash)
         cmd.add_argument("--run-id", required=True, type=checked_id)
         cmd.add_argument("--timeout-minutes", type=int, default=30 if stage == "audit" else None,
@@ -187,6 +228,14 @@ def parse_args(argv=None):
                              metavar="MAIN=RESERVE", help="Apply the same frozen reserve swap to both models")
     args = parser.parse_args(argv)
     if args.stage != "prepare":
+        if not 1 <= args.concurrency <= 32:
+            parser.error("--concurrency must be between 1 and 32")
+        if args.model == "glm53" and (args.gpu or args.concurrency != CONCURRENCY or args.stage == "screen"):
+            parser.error("custom hardware and concurrency are qualified separately for V4")
+        args.gpu = args.gpu or ("h100" if args.model == "dsv4" else "h200")
+        if args.stage == "screen":
+            args.ladder = args.ladder or ((4, 8) if args.gpu == "h100" else (8, 16, 24, 32))
+            args.concurrency = args.ladder[-1]
         maximum = 30 if args.stage == "audit" else 24 * 60
         if not 2 <= args.timeout_minutes <= maximum:
             parser.error(f"{args.stage} requires 2–{maximum} minutes")
@@ -482,7 +531,7 @@ def audit_archive(args, identity, volume):
     return evidence
 
 
-def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, deadline, groups):
+def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, deadline, groups, concurrency):
     from training.data.run_capture import run
 
     boot_record = read_json(boot / "boot.json")
@@ -490,12 +539,13 @@ def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, de
         family=args.model, model=args.model, model_revision=boot_record["model_revision"],
         server_source=boot_record["pins"]["sglang"], endpoint=f"http://127.0.0.1:{PORT}",
         stage=args.stage, positions=quota, cohort=cohort, parquet=parquet, archive=archive,
-        scratch=boot, summary=output, reference=REPO / ORACLE, concurrency=CONCURRENCY,
+        scratch=boot, summary=output, reference=REPO / ORACLE, concurrency=concurrency,
         timeout=600, drain_timeout=120,
     )
     if not run(trial, publish=None if publisher is None else publisher.publish,
                deadline=deadline, groups=groups):
-        raise RuntimeError(f"incomplete {output.stem}; inspect {output.name}")
+        if args.stage != "screen":
+            raise RuntimeError(f"incomplete {output.stem}; inspect {output.name}")
     return read_json(output)
 
 
@@ -531,6 +581,8 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
     groups, replacements = (
         paired_groups(read_json(cohort), args.replace_trajectory) if args.stage == "full" else (None, {})
     )
+    if args.stage == "screen":
+        groups = engineering_groups(read_json(cohort), 1, 64)
     record = dict(
         identity=identity, attempt=attempt_name, stage=args.stage, replacements=replacements,
         status="running", started_ns=time.time_ns(), timeout_s=args.timeout_minutes * 60,
@@ -566,10 +618,13 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                 boot = scratch / (mode + "-ranks")
                 env = {**os.environ, "PORT": str(PORT)}
                 flags = {"ordinary": ["--ordinary"], "audit": ["--audit"]}.get(mode, [])
+                concurrency = 2 if mode == "audit" else args.concurrency
+                if args.stage == "screen":
+                    flags.append("--measure-capture")
                 command = [
                     "bash", str(REPO / "scripts/local/capture-latent.sh"), "native-server",
                     "--family", args.model, "--checkpoint", str(checkpoint), "--scratch", str(boot),
-                    "--port", str(PORT), "--concurrency", str(CONCURRENCY),
+                    "--port", str(PORT), "--concurrency", str(concurrency), "--gpu", args.gpu,
                     "--context", str(CONTEXT), "--memory-fraction", str(identity["memory_fraction"]), *flags,
                 ]
                 launch = time.monotonic()
@@ -588,17 +643,32 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                         if len(devices) != 4 or any(expected_gpu not in gpu["name"] for gpu in devices):
                             raise ValueError(f"allocated GPU type differs from run identity: {devices}")
                         record[f"{mode}_startup_s"] = time.monotonic() - launch
-                        for quota in quotas:
-                            name = mode if args.stage != "performance" or mode == "ordinary" else f"performance-{quota}"
+                        points = [(point, 1) for point in args.ladder] if mode == "screen" else [
+                            (concurrency, quota) for quota in quotas
+                        ]
+                        for client_concurrency, quota in points:
+                            if mode == "screen":
+                                name = f"c{client_concurrency}"
+                            elif args.stage == "performance" and mode != "ordinary":
+                                name = f"performance-{quota}"
+                            else:
+                                name = mode
                             publisher = PublishedArchives(root / name, results.commit) if quota else None
                             archive = scratch / name
                             if publisher is not None and previous is not None:
                                 _, active = publisher.recover(archive)
                                 publisher.prune_unreferenced(active)
-                            summaries[name] = run_trial(
+                            summary = summaries[name] = run_trial(
                                 args, parquet, cohort, boot, attempt / f"{name}.json",
-                                quota, publisher, archive, deadline, groups,
+                                quota, publisher, archive, deadline, groups, client_concurrency,
                             )
+                            if mode == "screen":
+                                decision = screen_point(summary, client_concurrency)
+                                record.setdefault("points", []).append(decision)
+                                write_json(attempt / "screen.json", record["points"])
+                                results.commit()
+                                if not decision["passed"]:
+                                    break
                 finally:
                     if log.is_file():
                         shutil.copyfile(log, attempt / log.name)
@@ -723,10 +793,11 @@ def submit(args, context):
     )(prepare_remote)
 
     if args.stage != "prepare":
+        gpu_type = {"h100": "H100!:4", "h200": "H200:4"}[args.gpu]
         results = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True, version=2)
         locks = modal.Dict.from_name(RUN_LOCKS, create_if_missing=True).hydrate()
         gpu = app.function(
-            image=image, volumes={**mounts, str(RESULTS): results}, gpu=GPUS[args.model],
+            image=image, volumes={**mounts, str(RESULTS): results}, gpu=gpu_type,
             cpu=CPU_CORES, memory=MEMORY_MIB,
             timeout=args.timeout_minutes * 60, max_containers=1, retries=0,
         )(gpu_worker)
@@ -747,7 +818,7 @@ def submit(args, context):
         )
         if args.stage != "prepare":
             identity = dict(
-                result, parquet=DATASET_SHA256, gpu=GPUS[args.model], concurrency=CONCURRENCY,
+                result, parquet=DATASET_SHA256, gpu=gpu_type, concurrency=args.concurrency,
                 context=CONTEXT, memory_fraction=MEMORY_FRACTION[args.model],
             )
             check_cpu.remote(args, identity)

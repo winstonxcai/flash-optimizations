@@ -24,6 +24,31 @@ class CaptureTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_screen_defaults_and_qualification(self):
+        args = capture.parse_args(["screen", "--gpu", "h200", "--run-id", "h200",
+                                   "--timeout-minutes", "40"])
+        self.assertEqual((args.ladder, args.concurrency), ((8, 16, 24, 32), 32))
+        ranks = [dict(rank=i, peak_active_requests=16, retractions=0,
+                      minimum_sampled_free_bytes=2 << 30) for i in range(4)]
+        summary = dict(device_measurements=ranks, requested=64, completed=64, measured=64,
+                       prompts_per_second=1.0)
+        self.assertTrue(capture.screen_point(summary, 16)["passed"])
+        self.assertFalse(capture.screen_point(summary, 24)["passed"])
+        ranks[3]["minimum_sampled_free_bytes"] -= 1
+        self.assertFalse(capture.screen_point(summary, 16)["passed"])
+        ranks[3]["minimum_sampled_free_bytes"] += 1
+        ranks[2]["retractions"] = 1
+        self.assertFalse(capture.screen_point(summary, 16)["passed"])
+
+    def test_hardware_screen_uses_training_length_range(self):
+        groups = [[dict(trajectory=f"t{i:03}", turn=0, tokens=i)] for i in range(240)]
+        manifest = {"splits": {"train": {"main": groups[::-1]}}}
+        picked = capture.engineering_groups(manifest, 1, 64)
+        self.assertEqual(len({g[0]["trajectory"] for g in picked}), 64)
+        self.assertEqual((picked[0], picked[-1]), (groups[0], groups[-1]))
+        with self.assertRaises(ValueError):
+            capture.engineering_groups(manifest, 4, 32)
+
     def test_wrong_fork_pin_and_tampered_image_are_rejected(self):
         hook = self.root / "hook.py"
         hook.write_text("original")

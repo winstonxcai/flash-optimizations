@@ -1170,6 +1170,32 @@ costs and assume independent requests until prefix reuse is validated. The full
 run projects GPU-days only from an uninterrupted 500-prompt measurement.
 Resumed runs report the last attempt's rate and number of fresh prompts.
 
+#### V4 concurrency screen
+
+The screen tests where usable one-position capture throughput peaks before
+raising the collection concurrency. It reuses one eager TP4 boot per device
+at MF0.82 and flushes the cache between points. Each point replays the same
+64 distinct training trajectories, selected across the length range. Audit,
+performance, and full default to H100/C2. The two-prompt audit uses a C2
+all-rank boot even when qualifying an identity with a higher capture ceiling.
+The regular screen separately verifies the requested active load.
+
+```bash
+python -m scripts.modal.capture screen --model dsv4 --gpu h100 \
+  --run-id "$H100_SCREEN_ID" --timeout-minutes "$SCREEN_MINUTES"
+python -m scripts.modal.capture screen --model dsv4 --gpu h200 \
+  --run-id "$H200_SCREEN_ID" --timeout-minutes "$SCREEN_MINUTES"
+```
+
+Default ladders are C4/C8 and C8/C16/C24/C32, respectively. Use `--ladder`
+to set an increasing comma-separated list. A point must complete and publish
+all captures, reach its requested active load on every rank, and retain at
+least 2 GiB of sampled free device memory per rank without retraction.
+Stop the ladder at the first failed point and keep its measurements. The
+per-rank records contain model-forward tokens and CUDA elapsed time by phase,
+allocator peaks, sampled free memory, and peak raw-buffer bytes. Request
+throughput includes durable publication and excludes boot time.
+
 The output root is `remnant-capture-results/<model>/<stage>/<run-id>`. Use the
 same full-stage run ID for both model families. Restore an interrupted full
 stage with the same command and `--resume`. The worker restores the latest

@@ -199,11 +199,13 @@ def run(args, *, publish=None, deadline=None, groups=None):
     if (boot["model_revision"] != args.model_revision
             or boot["pins"]["sglang"] != args.server_source
             or boot["family"] != args.family
-            or boot["concurrency"] != args.concurrency
+            or (args.concurrency > boot["concurrency"] if args.stage == "screen"
+                else args.concurrency != boot["concurrency"])
             or (bool(args.positions) and args.stage == "audit") != (boot["phase"] == "audit")):
         raise ValueError("client settings do not match the pinned server boot")
     if args.positions and boot["phase"] == "ordinary":
         raise ValueError("ordinary boot has the capture observer disabled")
+    measured_device = boot.get("measure_capture", False)
     reference = v4_reference(args.reference) if args.family == "dsv4" and args.stage == "audit" else None
     args.archive.mkdir(parents=True, exist_ok=True)
     expected = {
@@ -224,6 +226,9 @@ def run(args, *, publish=None, deadline=None, groups=None):
         prefix_lengths(args.endpoint, groups, source, args.model, deadline)
         if args.stage == "performance" else {}
     )
+    if measured_device:
+        for rank in range(4):
+            (args.scratch / f"measurement-{rank}.json").unlink(missing_ok=True)
     before = file_bytes(args.archive)
     start = time.monotonic()
     publication_failed = Event()
@@ -306,10 +311,22 @@ def run(args, *, publish=None, deadline=None, groups=None):
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         records = [r for group in pool.map(group_capture, groups) for r in group]
     elapsed = time.monotonic() - start
+    device_measurements = []
+    if measured_device:
+        requests.post(
+            args.endpoint + "/flush_cache", params={"timeout": 45},
+            timeout=(15, time_left(60, deadline)),
+        ).raise_for_status()
+        for rank in range(4):
+            path = args.scratch / f"measurement-{rank}.json"
+            if not path.is_file():
+                raise ValueError(f"missing forward measurements for TP rank {rank}")
+            device_measurements.append(json.loads(path.read_text()))
     completed = [r for r in records if r.get("status") == "complete" or r.get("resumed")]
     measured = [r for r in completed if not r.get("resumed")]
     summary = dict(
-        settings=expected, wall_seconds=elapsed, requested=len(records), completed=len(completed),
+        settings=expected, wall_seconds=elapsed, requested=sum(map(len, groups)), completed=len(completed),
+        device_measurements=device_measurements, server_concurrency=boot["concurrency"],
         measured=len(measured), prompts_per_second=len(measured) / elapsed,
         gpu_seconds_per_prompt=None if not measured else 4 * elapsed / len(measured),
         durable_bytes=file_bytes(args.archive) - before, requests=records,
@@ -335,7 +352,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
         json.dump(summary, stream, indent=2, allow_nan=False)
         stream.write("\n")
     print(json.dumps({key: val for key, val in summary.items() if key != "requests"}), flush=True)
-    if len(completed) != len(records):
+    if len(completed) != summary["requested"]:
         return False
     return True
 
