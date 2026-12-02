@@ -721,7 +721,7 @@ def submit(args, context):
 
     if args.stage != "prepare":
         results = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True, version=2)
-        locks = modal.Dict.from_name(RUN_LOCKS, create_if_missing=True)
+        locks = modal.Dict.from_name(RUN_LOCKS, create_if_missing=True).hydrate()
         gpu = app.function(
             image=image, volumes={**mounts, str(RESULTS): results}, gpu=GPUS[args.model],
             cpu=CPU_CORES, memory=MEMORY_MIB,
