@@ -74,6 +74,46 @@ def compare_bytes(left, right):
             and tensor_bytes(left) == tensor_bytes(right))
 
 
+def aligned_order(owner, piece, indices, mask, context):
+    """Return the piece's valid row positions in owner order, preserving duplicates."""
+    if compare_bytes(owner[indices], piece[indices]) and compare_bytes(owner[mask], piece[mask]):
+        return None
+    owner_rows = owner[indices][owner[mask]]
+    piece_rows = piece[indices][piece[mask]]
+    owner_sorted = owner_rows.argsort(stable=True)
+    piece_sorted = piece_rows.argsort(stable=True)
+    if not compare_bytes(owner_rows[owner_sorted], piece_rows[piece_sorted]):
+        logical = None
+        if indices == "selection" and "logical" in owner and "logical" in piece:
+            logical = compare_bytes(owner["logical"].sort().values, piece["logical"].sort().values)
+        raise ValueError(
+            f"rank {indices} row multiset differs ({len(owner_rows)} vs {len(piece_rows)}); "
+            f"same logical multiset={logical}: {context}"
+        )
+    return piece_sorted[owner_sorted.argsort()]
+
+
+def verify_rank_rows(owner, piece, common, rank, order, context):
+    if piece["eps"] != owner["eps"]:
+        raise ValueError(f"rank RMSNorm epsilon mismatch: {context}")
+    for key in ("raw", "logical", "native", "frequencies"):
+        if key in owner:
+            value = piece[key] if order is None else piece[key][order]
+            if not compare_bytes(owner[key], value):
+                raise ValueError(f"rank {key} bytes disagree after aligning selected rows: {context}")
+    for key in ("weight", "query_frequency"):
+        if key in owner and not compare_bytes(owner[key], piece[key]):
+            raise ValueError(f"rank {key} bytes disagree: {context}")
+    if "swa" in owner:
+        swa_order = aligned_order(owner, piece, "swa_selection", "swa_valid", context)
+        value = piece["swa"] if swa_order is None else piece["swa"][swa_order]
+        if not compare_bytes(owner["swa"], value):
+            raise ValueError(f"rank SWA bytes disagree after aligning selected rows: {context}")
+        if swa_order is not None:
+            common[f"rank_{rank}_swa_order"] = swa_order.argsort()
+            common[f"rank_{rank}_swa_valid"] = piece["swa_valid"]
+
+
 def combine(ranks, family, audit):
     if len(ranks) != 4 or [r["rank"] for r in ranks] != list(range(4)):
         raise ValueError("missing or duplicate tensor-parallel ranks")
@@ -90,45 +130,26 @@ def combine(ranks, family, audit):
             owner = pieces[number % 4]
             if "raw" not in owner:
                 raise ValueError(f"missing owning rank for {rid}, layer {layer}")
-            for rank, piece in enumerate(pieces):
-                differences = [
-                    name for name in ("position", "scale") if piece[name] != owner[name]
-                ]
-                differences.extend(
-                    name for name in ("selection", "valid")
-                    if not compare_bytes(piece[name], owner[name])
-                )
-                if differences:
-                    owner_selection = owner["selection"][owner["valid"]].sort().values
-                    rank_selection = piece["selection"][piece["valid"]].sort().values
-                    physical_equal = compare_bytes(owner_selection, rank_selection)
-                    logical_equal = None
-                    if "logical" in owner and "logical" in piece:
-                        logical_equal = compare_bytes(
-                            owner["logical"].sort().values, piece["logical"].sort().values,
-                        )
-                    raise ValueError(
-                        f"inconsistent layer selection for {rid}, layer {layer}, "
-                        f"owner {number % 4}, rank {rank}: {', '.join(differences)}; "
-                        f"runtime positions {owner['position']}/{piece['position']}; "
-                        f"valid row counts {len(owner_selection)}/{len(rank_selection)}; "
-                        f"same physical multiset={physical_equal}, "
-                        f"same logical multiset={logical_equal}"
-                    )
             common = dict(owner)
+            for rank, piece in enumerate(pieces):
+                context = f"{rid}, layer {layer}, owner {number % 4}, rank {rank}"
+                if piece["position"] != owner["position"] or piece["scale"] != owner["scale"]:
+                    raise ValueError(f"rank decode position or attention scale differs: {context}")
+                if family != "dsv4" and any(
+                    not compare_bytes(piece[key], owner[key]) for key in ("selection", "valid")
+                ):
+                    raise ValueError(f"inconsistent layer selection: {context}")
+                order = aligned_order(owner, piece, "selection", "valid", context)
+                if order is not None:
+                    common[f"rank_{rank}_c4_order"] = order.argsort()
+                    common[f"rank_{rank}_c4_valid"] = piece["valid"]
+                if audit:
+                    verify_rank_rows(owner, piece, common, rank, order, context)
             for key in ("q", "output", "sink", "lse"):
                 if key in owner:
                     if any(p[key].shape[0] != 16 for p in pieces):
                         raise ValueError(f"wrong local head count for {rid}, layer {layer}: {key}")
                     common[key] = torch.cat([p[key] for p in pieces])
-            if audit:
-                for piece in pieces:
-                    if piece["eps"] != owner["eps"]:
-                        raise ValueError(f"rank RMSNorm epsilon mismatch for {rid}/{layer}")
-                    for key in ("raw", "logical", "weight", "native", "swa", "frequencies",
-                                "query_frequency", "swa_selection", "swa_valid"):
-                        if key in owner and not compare_bytes(owner[key], piece[key]):
-                            raise ValueError(f"rank shared data mismatch for {rid}/{layer}/{key}")
             result[slot][layer] = common
     return result
 

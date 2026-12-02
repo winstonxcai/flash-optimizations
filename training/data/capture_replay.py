@@ -67,6 +67,23 @@ def mask_for(raw, keep):
     return torch.ones_like(raw, dtype=torch.bool).scatter_(-1, order[:, :512 - keep], False)
 
 
+def v4_audit_attention(record, state, c4_rows, math):
+    """Replay heads against each rank's own order using the byte-verified rows."""
+    outputs, lses = [], []
+    for rank in range(4):
+        heads = slice(rank * 16, (rank + 1) * 16)
+        c4_order = record.get(f"rank_{rank}_c4_order")
+        swa_order = record.get(f"rank_{rank}_swa_order")
+        c4 = c4_rows if c4_order is None else c4_rows[c4_order]
+        swa = state["swa"] if swa_order is None else state["swa"][swa_order]
+        output, _, lse = math.attention(
+            state["q"][heads], torch.cat((swa, c4)), state["sink"][heads], state["scale"],
+        )
+        outputs.append(output)
+        lses.append(lse)
+    return torch.cat(outputs), torch.cat(lses)
+
+
 def validate(record, family, reference=None):
     """Use actual Native targets and require the existing output tolerance."""
     if record["q"].shape != (64, 512) or record["output"].shape != (64, 512):
@@ -79,7 +96,7 @@ def validate(record, family, reference=None):
     if family == "dsv4":
         math, ref = reference
         state, native_rows = v4_state(record, math)
-        baseline, _, lse = math.attention(state["q"], native_rows, state["sink"], state["scale"])
+        baseline, lse = v4_audit_attention(record, state, native_rows[len(state["swa"]):], math)
         if "lse" in record:
             torch.testing.assert_close(lse, record["lse"].float(), atol=0.01, rtol=0)
         for keep in (192, 256):
@@ -88,9 +105,7 @@ def validate(record, family, reference=None):
                 math, ref, raw, mask_for(raw, keep), state["weight"], state["eps"],
                 state["freq"], retained_features=keep,
             )
-            value, _, _ = math.attention(
-                state["q"], torch.cat((state["swa"], packed)), state["sink"], state["scale"]
-            )
+            value, _ = v4_audit_attention(record, state, packed, math)
             outputs[keep] = rounded_output(math, value, state["query_freq"])
         target = state["target"]
     else:

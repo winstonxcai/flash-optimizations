@@ -15,7 +15,7 @@ import torch
 
 from training.data.capture_archive import Archive, combine, compare_bytes, decode, encode
 from training.data.capture_cohort import rank
-from training.data.capture_replay import glm_attention, glm_rows, validate
+from training.data.capture_replay import glm_attention, glm_rows, validate, v4_audit_attention
 from training.data.run_capture import body, workload
 
 
@@ -66,22 +66,42 @@ class NativeCaptureTests(unittest.TestCase):
         self.assertEqual(errors.keys(), {192, 256})
         self.assertTrue(all(0 < error < 1 for error in errors.values()))
 
-    def test_rank_mismatch_distinguishes_order_from_membership(self):
+    def test_v4_rank_alignment_preserves_duplicates_and_native_order(self):
+        physical = torch.tensor([10, 12, 12, -1])
+        logical = torch.tensor([0, 2, 2])
+        rows = torch.arange(3).view(-1, 1).float()
         owner = dict(
-            raw=torch.zeros((3, 512)), logical=torch.tensor([0, 2, 2]),
-            selection=torch.tensor([10, 12, 12, -1]), valid=torch.tensor([1, 1, 1, 0], dtype=torch.bool),
-            position=79_000, scale=1.0,
+            raw=rows, logical=logical, selection=physical, valid=physical != -1,
+            q=torch.zeros(16, 512), output=torch.zeros(16, 512),
+            position=79_000, scale=1.0, eps=1e-6,
         )
-        piece = dict(owner, selection=torch.tensor([12, 10, 12, -1]), logical=torch.tensor([2, 0, 2]))
+        order = torch.tensor([1, 0, 2])
+        reordered = dict(
+            owner, selection=physical[[1, 0, 2, 3]], logical=logical[order], raw=rows[order],
+        )
         records = [
             dict(rank=rank, rid="capture1-test", family="dsv4", slots={0: {2: value}})
-            for rank, value in enumerate((owner, piece, owner, owner))
+            for rank, value in enumerate((owner, reordered, owner, owner))
         ]
         with patch.dict("training.data.capture_archive.LAYERS", {"dsv4": (2,)}):
-            with self.assertRaisesRegex(ValueError, "same physical multiset=True, same logical multiset=True"):
+            merged = combine(records, "dsv4", True)[0][2]
+            torch.testing.assert_close(merged["rank_1_c4_order"], order)
+            self.assertTrue(compare_bytes(merged["raw"], rows))
+            self.assertEqual(merged["q"].shape, (64, 512))
+            state = dict(q=merged["q"], sink=torch.zeros(64), swa=torch.empty((0, 1)), scale=1.0)
+            observed = []
+
+            def attention(q, kv, sink, scale):
+                observed.append(kv.flatten().tolist())
+                return q, None, sink
+
+            v4_audit_attention(merged, state, rows, SimpleNamespace(attention=attention))
+            self.assertEqual(observed, [[0, 1, 2], [1, 0, 2], [0, 1, 2], [0, 1, 2]])
+            reordered["raw"] = rows
+            with self.assertRaisesRegex(ValueError, "raw bytes disagree"):
                 combine(records, "dsv4", True)
-            piece["logical"] = torch.tensor([2, 0, 3])
-            with self.assertRaisesRegex(ValueError, "same logical multiset=False"):
+            reordered["selection"] = torch.tensor([12, 11, 12, -1])
+            with self.assertRaisesRegex(ValueError, "row multiset differs"):
                 combine(records, "dsv4", True)
 
     def test_history_slice_excludes_current_and_later_replies(self):

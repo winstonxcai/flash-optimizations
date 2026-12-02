@@ -31,7 +31,9 @@ REPO = Path(__file__).resolve().parents[2]
 RUNTIME = Path("third_party/sglang-v0.5.22")
 REFERENCE = "e8d248a2037ce566e6f9e2dbd1cd45f5885de784"
 CONTEXT = 163840
-MEMORY_FRACTION = 0.86
+# All-rank V4 audits reserve more HBM than the regular capture path. The
+# first C2 boot at 0.86 fell to 30 MiB free while loading decode kernels.
+MEMORY_FRACTION = {"dsv4": 0.82, "glm53": 0.86}
 ORACLE = Path("reference/python/sglang/benchmark/remnant/calibrate.py")
 BASE_DIGEST = "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e"
 COHORT = "fff996910c7c52b039304d8d02dde2d29bb8dd3a7147a33e66c5ac932848b89b"
@@ -568,7 +570,7 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                     "bash", str(REPO / "scripts/local/capture-latent.sh"), "native-server",
                     "--family", args.model, "--checkpoint", str(checkpoint), "--scratch", str(boot),
                     "--port", str(PORT), "--concurrency", str(CONCURRENCY),
-                    "--context", str(CONTEXT), "--memory-fraction", str(MEMORY_FRACTION), *flags,
+                    "--context", str(CONTEXT), "--memory-fraction", str(identity["memory_fraction"]), *flags,
                 ]
                 launch = time.monotonic()
                 log = scratch / f"{mode}-server.log"
@@ -600,8 +602,9 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                 finally:
                     if log.is_file():
                         shutil.copyfile(log, attempt / log.name)
-                    # Failed rank writes can carry useful ownership diagnostics.
-                    for report in boot.glob("*/rank-*.json"):
+                    # Preserve raw audit evidence if the client rejected a prompt.
+                    rank_pattern = "*/rank-*.*" if args.stage == "audit" else "*/rank-*.json"
+                    for report in boot.glob(rank_pattern):
                         target = attempt / "rank-failures" / report.parent.name
                         target.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(report, target / report.name)
@@ -745,7 +748,7 @@ def submit(args, context):
         if args.stage != "prepare":
             identity = dict(
                 result, parquet=DATASET_SHA256, gpu=GPUS[args.model], concurrency=CONCURRENCY,
-                context=CONTEXT, memory_fraction=MEMORY_FRACTION,
+                context=CONTEXT, memory_fraction=MEMORY_FRACTION[args.model],
             )
             check_cpu.remote(args, identity)
             result = gpu.remote(args, identity, results, locks)
