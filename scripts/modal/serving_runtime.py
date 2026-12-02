@@ -154,7 +154,7 @@ def stop_process_group(process: subprocess.Popen) -> None:
 def running_server(
     env: dict[str, str], log: Path, deadline: float, *, repo: Path,
     host: str = "127.0.0.1", extra_args: tuple[str, ...] = (),
-    fatal_markers: tuple[str, ...] = (),
+    fatal_markers: tuple[str, ...] = (), command: list[str] | None = None,
 ) -> Iterator[subprocess.Popen]:
     """Wait for HTTP health and stop the entire owned group on every exit."""
     port = int(env["PORT"])
@@ -164,7 +164,7 @@ def running_server(
             probe.bind((host, port))
         except OSError as exc:
             raise RuntimeError(f"cannot bind serving address {host}:{port}: {exc}") from exc
-    command = [
+    command = command or [
         "bash", str(repo / "scripts/local/run-server.sh"), env["SERVING_MODE"],
         env["MODEL_PATH"], host, str(port), *extra_args,
     ]

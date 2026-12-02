@@ -1,0 +1,11 @@
+# Stock Native attention with the pinned SGLang capture hooks.
+# Author: Winston Cai.
+# Build context is produced by scripts.modal.capture from verified Git objects.
+FROM lmsysorg/sglang:v0.5.22-cu130@sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e
+ARG MODAL_VERSION
+RUN python3 -m pip install --disable-pip-version-check --no-cache-dir \
+    "modal==${MODAL_VERSION}" pyarrow==21.0.0 zstandard==0.25.0
+COPY source /opt/remnant-capture
+WORKDIR /opt/remnant-capture
+ENV PYTHONPATH=/opt/remnant-capture/third_party/sglang-v0.5.22/python:/opt/remnant-capture
+RUN python3 -m scripts.modal.capture --check-image

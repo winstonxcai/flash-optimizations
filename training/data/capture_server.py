@@ -21,6 +21,7 @@ from scripts.model_profiles import model_profile
 REPO = Path(__file__).resolve().parents[2]
 UPSTREAM = "baa9befa381511cd4d56f83980951e5a45fffc6d"
 FLASHMLA = "3620b63fc4ebe33950c50e1b7701b6607f44150e"
+IMAGE_MANIFEST = "capture-image.json"
 
 
 def git(root, *args):
@@ -28,6 +29,9 @@ def git(root, *args):
 
 
 def source_pins():
+    manifest = REPO / IMAGE_MANIFEST
+    if not (REPO / ".git").exists() and manifest.is_file():
+        return image_source_pins(manifest)
     pins = {}
     for name in ("sglang", "flashmla"):
         relative = f"third_party/{name}-v0.5.22"
@@ -48,6 +52,19 @@ def source_pins():
     return pins
 
 
+def image_source_pins(manifest):
+    """Validate the source bundle constructed from verified Git objects."""
+    bundle = json.loads(manifest.read_bytes())
+    pins = bundle["pins"]
+    if bundle["upstream"] != UPSTREAM or pins["flashmla"] != FLASHMLA:
+        raise ValueError("incorrect capture image source pins")
+    for name, digest in bundle["files"].items():
+        path = manifest.parent / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"capture image source mismatch: {name}")
+    return pins
+
+
 def prepare(args):
     import torch
 
@@ -64,6 +81,8 @@ def prepare(args):
         name = torch.cuda.get_device_name(device)
         if args.family == "dsv4" and ("H100" not in name or total < 75 * 2**30):
             raise ValueError(f"V4 pilot expects 80 GB H100 hardware, found {name}")
+        if not (REPO / ".git").exists() and args.family == "glm53" and "H200" not in name:
+            raise ValueError(f"GLM Modal pilot expects H200 hardware, found {name}")
         devices.append(dict(name=name, free_bytes=free, capacity_bytes=total))
     # Conservative bound for the audited all-rank path. Default capacity grows
     # with active requests only and is reserved by lowering the serving pool.
@@ -98,15 +117,17 @@ def prepare(args):
     if importlib.util.find_spec("sgl_kernel") is None:
         raise ValueError("stock SGLang GPU environment is missing sgl_kernel")
     if args.family == "dsv4":
+        from sgl_kernel import flashmla_ops
         from sgl_kernel.flash_mla import flash_mla_with_kvcache
 
-        if not callable(flash_mla_with_kvcache):
+        if flashmla_ops is None or not callable(flash_mla_with_kvcache):
             raise ValueError("stock FlashMLA sparse attention binding is unavailable")
     if args.scratch.exists():
         raise ValueError("use a fresh scratch directory")
     if shutil.disk_usage(args.scratch.parent).free < 8 * 2**30:
         raise ValueError("fewer than 8 GiB free for bounded staging and diagnostics")
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", args.port))
     return {"pins": pins, "devices": devices, "shadow_bytes_per_rank_bound": shadow,
             "model_revision": profile.revision}

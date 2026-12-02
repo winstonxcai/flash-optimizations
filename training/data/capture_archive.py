@@ -128,9 +128,11 @@ def unpack(obj):
 class Archive:
     """Each prompt and its referenced rows commit in a single transaction."""
 
-    def __init__(self, root: Path, trajectory: str, *, writable=False):
+    def __init__(self, root: Path, trajectory: str, *, writable=False, snapshot: Path | None = None):
         key = hashlib.sha256(trajectory.encode()).hexdigest()
-        path = root.resolve() / f"{key}.sqlite3"
+        path = snapshot.resolve() if snapshot is not None else root.resolve() / f"{key}.sqlite3"
+        if snapshot is not None and writable:
+            raise ValueError("published snapshots are read-only")
         self.path = path
         self.db = sqlite3.connect(path if writable else f"{path.as_uri()}?mode=ro", uri=not writable)
         if writable:

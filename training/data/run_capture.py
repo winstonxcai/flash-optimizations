@@ -11,6 +11,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import requests
@@ -28,14 +29,16 @@ def workload(manifest, stage):
         for split, selection in splits.items() for group in selection["main"] for p in group
     }
     if stage == "full":
-        groups = [g for selection in splits.values() for g in selection["main"]]
-    else:
-        groups = []
-        for prompt in manifest[stage]:
-            if groups and prompt["trajectory"] == groups[-1][0]["trajectory"]:
-                groups[-1].append(prompt)
-            else:
-                groups.append([prompt])
+        return [
+            [dict(p, split=split) for p in group]
+            for split, selection in splits.items() for group in selection["main"]
+        ]
+    groups = []
+    for prompt in manifest[stage]:
+        if groups and prompt["trajectory"] == groups[-1][0]["trajectory"]:
+            groups[-1].append(prompt)
+        else:
+            groups.append([prompt])
     return [
         [dict(p, split=split_by_turn[(p["trajectory"], p["turn"])]) for p in group]
         for group in groups
@@ -94,7 +97,7 @@ def body(history, prompt, rid, model):
     }
 
 
-def prefix_lengths(endpoint, groups, source, model):
+def prefix_lengths(endpoint, groups, source, model, deadline=None):
     """Compare target-model rendered tokens without persisting conversation material."""
     lengths = {}
     for group in groups:
@@ -105,7 +108,7 @@ def prefix_lengths(endpoint, groups, source, model):
             rendered = body(source[prompt["row"]], prompt, "token-audit", model)
             request = {name: rendered[name] for name in
                        ("model", "messages", "tools", "chat_template_kwargs")}
-            response = requests.post(endpoint + "/v1/tokenize", json=request, timeout=(15, 120))
+            response = requests.post(endpoint + "/v1/tokenize", json=request, timeout=(15, time_left(120, deadline)))
             response.raise_for_status()
             tokens = response.json()["tokens"]
             shared = next((i for i, (left, right) in enumerate(zip(previous, tokens))
@@ -168,7 +171,20 @@ def file_bytes(root):
     return sum(p.stat().st_size for p in root.glob("*.sqlite3"))
 
 
-def run(args):
+class CapturePublicationError(Exception):
+    pass
+
+
+def time_left(limit, deadline):
+    if deadline is None:
+        return limit
+    remaining = min(limit, deadline - time.monotonic())
+    if remaining <= 0:
+        raise TimeoutError("capture job exhausted its time budget")
+    return remaining
+
+
+def run(args, *, publish=None, deadline=None, groups=None):
     manifest_bytes = args.cohort.read_bytes()
     manifest = json.loads(manifest_bytes)
     if manifest["dataset_revision"] != DATASET_REVISION:
@@ -176,7 +192,8 @@ def run(args):
     with args.parquet.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != DATASET_SHA256:
             raise ValueError("wrong Parquet data")
-    groups = workload(manifest, args.stage)
+    if groups is None:
+        groups = workload(manifest, args.stage)
     source = histories(args.parquet, groups)
     boot = json.loads((args.scratch / "boot.json").read_text())
     if (boot["model_revision"] != args.model_revision
@@ -201,18 +218,24 @@ def run(args):
     }
     if args.stage == "audit" and not args.positions:
         raise ValueError("audit must capture data")
-    requests.post(args.endpoint + "/flush_cache", params={"timeout": 45}, timeout=(15, 60)).raise_for_status()
+    requests.post(args.endpoint + "/flush_cache", params={"timeout": 45}, timeout=(15, time_left(60, deadline))).raise_for_status()
     torch.set_num_threads(1)
     rendered_lengths = (
-        prefix_lengths(args.endpoint, groups, source, args.model)
+        prefix_lengths(args.endpoint, groups, source, args.model, deadline)
         if args.stage == "performance" else {}
     )
     before = file_bytes(args.archive)
     start = time.monotonic()
+    publication_failed = Event()
 
     def group_capture(group):
         output = []
         for prompt in group:
+            if publication_failed.is_set():
+                return output
+            if deadline is not None and time.monotonic() >= deadline:
+                output.append(dict(prompt, status="failed", error="capture job deadline reached"))
+                continue
             key = hashlib.sha256(f'{prompt["trajectory"]}:{prompt["turn"]}'.encode()).hexdigest()[:24]
             rid = f"capture{args.positions}-{key}" if args.positions else f"control-{key}"
             item = dict(prompt, rid=rid, group_size=len(group))
@@ -225,7 +248,10 @@ def run(args):
                         continue
             try:
                 request_id = f"{rid}-{uuid4().hex}"
-                item.update(generate(args.endpoint, body(source[prompt["row"]], prompt, request_id, args.model), args.timeout))
+                item.update(generate(
+                    args.endpoint, body(source[prompt["row"]], prompt, request_id, args.model),
+                    time_left(args.timeout, deadline),
+                ))
                 item["capture_request_id"] = request_id
                 tokens = rendered_lengths.get((prompt["trajectory"], prompt["turn"]))
                 if tokens is not None:
@@ -234,7 +260,7 @@ def run(args):
                         raise ValueError("rendered token audit disagrees with generation usage")
                 item.update(expected)
                 if args.positions:
-                    shards = collect(args.scratch / request_id, args.drain_timeout)
+                    shards = collect(args.scratch / request_id, time_left(args.drain_timeout, deadline))
                     slots = combine(shards, args.family, args.stage == "audit")
                     expected_positions = min(args.positions, item["usage"]["completion_tokens"] - 1)
                     if not 1 <= len(slots) <= args.positions or len(slots) < expected_positions:
@@ -251,12 +277,23 @@ def run(args):
                             validate(state, args.family, reference)
                             for layers in slots.values() for state in layers.values()
                         ]
-                    publish = time.monotonic()
+                    item["status"] = "complete"
+                    publication_started = time.monotonic()
                     with Archive(args.archive, prompt["trajectory"], writable=True) as archive:
                         old_size = archive.path.stat().st_size
                         archive.publish(rid, slots, item, verify=args.stage == "audit")
-                        item["archive_growth_bytes"] = archive.path.stat().st_size - old_size
-                    item["publication_seconds"] = time.monotonic() - publish
+                    # A failed durable write must stop the run. Continuing could
+                    # conceal a published prompt or race a later snapshot.
+                    if publish is not None:
+                        try:
+                            if publication_failed.is_set():
+                                return output
+                            publish(archive.path, item)
+                        except Exception as error:
+                            publication_failed.set()
+                            raise CapturePublicationError(f"cannot publish {rid}") from error
+                    item["archive_growth_bytes"] = archive.path.stat().st_size - old_size
+                    item["publication_seconds"] = time.monotonic() - publication_started
                     for rank in range(4):
                         (args.scratch / request_id / f"rank-{rank}.pt").unlink()
                     (args.scratch / request_id).rmdir()
@@ -299,7 +336,8 @@ def run(args):
         stream.write("\n")
     print(json.dumps({key: val for key, val in summary.items() if key != "requests"}), flush=True)
     if len(completed) != len(records):
-        raise SystemExit(1)
+        return False
+    return True
 
 
 def main():
@@ -324,7 +362,8 @@ def main():
     if args.family == "dsv4" and args.stage == "audit" and args.reference is None:
         parser.error("V4 audit requires --reference pointing to the maintained calibrate.py")
     args.archive = args.archive.resolve()
-    run(args)
+    if not run(args):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,150 @@
+"""CPU tests for Modal capture input identity, publication and launch gates.
+
+Author: Winston Cai.
+"""
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from scripts.modal import capture
+from scripts.model_profiles import ModelProfile, check_model_cache
+from training.data.capture_archive import Archive
+from training.data.capture_server import FLASHMLA, UPSTREAM, image_source_pins
+
+
+class CaptureTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_wrong_fork_pin_and_tampered_image_are_rejected(self):
+        hook = self.root / "hook.py"
+        hook.write_text("original")
+        manifest = self.root / "capture-image.json"
+        pins = {"sglang": "capture", "flashmla": FLASHMLA, "parent": "parent"}
+        evidence = {
+            "upstream": UPSTREAM, "pins": pins, "files": {hook.name: capture.digest(hook)},
+        }
+        capture.write_json(manifest, evidence)
+        self.assertEqual(image_source_pins(manifest), pins)
+        capture.write_json(manifest, {**evidence, "pins": {**pins, "flashmla": "wrong"}})
+        with self.assertRaisesRegex(ValueError, "source pins"):
+            image_source_pins(manifest)
+        capture.write_json(manifest, evidence)
+        hook.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "source mismatch"):
+            image_source_pins(manifest)
+
+    def test_prepare_refuses_missing_checkpoint_shard(self):
+        index = self.root / "model.safetensors.index.json"
+        capture.write_json(index, {"weight_map": {"layer": "missing.safetensors"}})
+        profile = ModelProfile(
+            "model", "revision", "hash", "dir", "volume", 1, None, (), ("v0.5.22",),
+        )
+        with patch.object(capture, "REPO", self.root), patch.object(capture, "check_image"), (
+            patch.object(capture, "MODELS", self.root.parent)
+        ), patch.object(capture, "model_profile", return_value=profile), (
+            patch.object(capture, "digest", return_value="image")
+        ):
+            args = SimpleNamespace(model="dsv4")
+            with patch.object(capture, "check_model_cache",
+                              side_effect=lambda profile, _: check_model_cache(profile, self.root)):
+                with self.assertRaisesRegex(RuntimeError, "missing.safetensors"):
+                    capture.prepare_remote(args, "image")
+
+    def test_snapshot_before_receipt_and_four_turn_resume(self):
+        local = self.root / "local"
+        local.mkdir()
+        durable = capture.PublishedArchives(self.root / "durable", lambda: None)
+
+        def store(root, turn, *, publish=True):
+            item = {"rid": f"turn-{turn}", "trajectory": "four", "turn": turn}
+            fields = {0: {2: {"raw": torch.arange(512).reshape(1, 512).float(), "position": turn}}}
+            with Archive(root, "four", writable=True) as archive:
+                archive.publish(item["rid"], fields, item)
+            if publish:
+                durable.publish(archive.path, item)
+            return archive.path
+
+        store(local, 0)
+        first_receipt, = durable.receipts.iterdir()
+        first_digest = capture.read_json(first_receipt)["sha256"]
+        interrupted = store(local, 1, publish=False)
+        orphan = durable.snapshots / f"{interrupted.stem}-{capture.digest(interrupted)}.sqlite3"
+        shutil.copyfile(interrupted, orphan)
+        recovered = self.root / "recovered"
+        records, active = durable.recover(recovered)
+        self.assertEqual(set(records), {"turn-0"})
+        self.assertEqual(len(active), 1)
+        self.assertIn(first_digest, next(iter(active)).name)
+        durable.prune_unreferenced(active)
+        self.assertFalse(orphan.exists())
+        for turn in (1, 2, 3):
+            store(recovered, turn)
+        records, active = durable.recover()
+        self.assertEqual(set(records), {f"turn-{i}" for i in range(4)})
+        snapshot, = active
+        with Archive(durable.snapshots, "four", snapshot=snapshot) as archive:
+            for i in range(4):
+                self.assertEqual(archive.read(f"turn-{i}")[0][2]["position"], i)
+        snapshot.write_bytes(b"damage")
+        with self.assertRaisesRegex(ValueError, "corrupt published"):
+            durable.recover()
+
+    def test_full_rejects_mismatched_or_failed_evidence(self):
+        args = SimpleNamespace(model="dsv4", stage="full", audit_id="audit", performance_id="perf")
+        identity = {"image_id": "im-a", "gpu": "H100!:4", "cohort": "frozen", "concurrency": 2}
+        with patch.object(capture, "RESULTS", self.root):
+            audit = capture.run_root(args, "audit", "audit")
+            perf = capture.run_root(args, "performance", "perf")
+            audit.mkdir(parents=True)
+            perf.mkdir(parents=True)
+            capture.write_json(audit / "qualified.json", {"stage": "audit", "passed": True, "identity": identity})
+            evidence = {"stage": "performance", "identity": identity, "passed": False, "audit_id": "audit"}
+            capture.write_json(perf / "qualified.json", evidence)
+            with self.assertRaisesRegex(ValueError, "performance evidence"):
+                capture.check_prior(args, identity)
+            capture.write_json(perf / "qualified.json", {**evidence, "passed": True})
+            with self.assertRaisesRegex(ValueError, "audit evidence"):
+                capture.check_prior(args, {**identity, "concurrency": 4})
+            capture.check_prior(args, identity)
+
+    def test_performance_requires_both_ratios_and_same_requests(self):
+        requests = [
+            {"trajectory": f"case-{i}", "turn": 0, "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+             "finish": "stop"} for i in range(32)
+        ]
+
+        def run(rate, quota, phase="capture"):
+            return dict(completed=32, measured=32, settings={"quota": quota, "phase": phase},
+                        prompts_per_second=rate, durable_bytes=32, requests=requests)
+
+        matched, one, four = run(100, 0), run(85, 1), run(70, 4)
+        self.assertTrue(capture.check_outputs(run(100, 0, "ordinary"), matched, one, four)["performance_gate"])
+        self.assertFalse(capture.check_outputs(run(110, 0, "ordinary"), matched, one, four)["performance_gate"])
+        ordinary = run(100, 0, "ordinary")
+        ordinary["requests"] = requests[::-1]
+        with self.assertRaisesRegex(ValueError, "differ in request"):
+            capture.check_outputs(ordinary, matched, one, four)
+
+    def test_paired_replacement_preserves_group_and_split(self):
+        def group(name, length):
+            return [{"trajectory": name, "turn": i} for i in range(length)]
+
+        manifest = {"splits": {"train": {"main": [group("main", 4), group("single", 1)],
+                                        "reserve": [group("reserve-single", 1), group("reserve", 4)]}}}
+        groups, mapping = capture.paired_groups(manifest, ["main=reserve"])
+        self.assertEqual(mapping, {"main": "reserve"})
+        self.assertEqual([(g[0]["trajectory"], g[0]["split"], len(g)) for g in groups],
+                         [("reserve", "train", 4), ("single", "train", 1)])
+
+
+if __name__ == "__main__":
+    unittest.main()

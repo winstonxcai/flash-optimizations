@@ -1127,3 +1127,65 @@ coverage, durable and transient bytes, and failures. Before assigning a
 100K rollout estimate, validate native prefix reuse against independent replay
 and measure the incremental transfer and inference costs. Until then the
 comparison command reports the observed independent-replay rate.
+
+### Modal capture on the v0.5.22 capture branch
+
+Use the verified `remnant-capture/v0.5.22` worktree and the Python interpreter
+that has the Modal CLI installed. Start in the `caiw` workspace with V4 Flash on
+4×H100. GLM uses 4×H200 and needs its own pinned checkpoint cache. Confirm
+workspace compute spend and active apps before launching any billable stage.
+
+```bash
+export MODAL_PROFILE=caiw
+modal billing summary
+modal app list
+# A pinned local Nebius Parquet and frozen cohort with population metadata.
+python -m scripts.modal.capture prepare --model dsv4 \
+  --parquet "$PARQUET" --cohort "$COHORT"
+python -m scripts.modal.capture audit --model dsv4 --run-id "$AUDIT_ID"
+python -m scripts.modal.capture performance --model dsv4 \
+  --run-id "$PERFORMANCE_ID" --audit-id "$AUDIT_ID" --timeout-minutes "$PERF_MINUTES"
+python -m scripts.modal.capture full --model dsv4 --run-id "$PAIR_ID" \
+  --audit-id "$AUDIT_ID" --performance-id "$PERFORMANCE_ID" --timeout-minutes "$FULL_MINUTES"
+```
+
+The default cohort SHA-256 is the frozen 500-prompt cohort with the top-100K
+population metadata. Pass the hash printed by `prepare` as `--cohort-sha256`
+on subsequent commands if using the equivalent original cohort file. Checkpoints
+and inputs are mounted read-only. `prepare` verifies all model files and the
+image before a GPU task can run. The capture image is built from stock SGLang
+v0.5.22 CUDA 13.0 with the pinned capture Python fork and a separate V4 replay
+reference. Image staging exports only committed Git objects. The builder uses
+no custom CUDA compilation.
+
+The V4 audit has one 30-minute allocation with zero runner retries. Budget
+about $10.17 for the full GPU worker window at list rates, plus image build,
+CPU validation and storage. Audit qualification runs in a CPU worker after the GPU
+phase completes. The 32-prompt run starts ordinary Native and the matched
+diagnostic in sequence. The one-position variant must reach at least 85% of
+both controls before full capture. The 100K estimates use measured capture
+costs and assume independent requests until prefix reuse is validated. The full
+run projects GPU-days only from an uninterrupted 500-prompt measurement.
+Resumed runs report the last attempt's rate and number of fresh prompts.
+
+The output root is `remnant-capture-results/<model>/<stage>/<run-id>`. Use the
+same full-stage run ID for both model families. Restore an interrupted full
+stage with the same command and `--resume`. The worker restores the latest
+checksummed DB snapshot for every trajectory and skips completed receipts.
+The selected manifest lists the archive path for each selected prompt.
+To load an archived row with `training.data.capture_archive.Archive`, pass the
+downloaded file as `snapshot=` and the receipt's trajectory as the second
+argument. The V4 layer iterator also accepts the selected manifest directly.
+Pass the downloaded run directory as its root, preserving the archive paths. For a paired replacement, list the same frozen
+`--replace-trajectory 'MAIN=RESERVE'` assignments in each model's resumed
+command. A replacement must match the split and number of turns, and prior
+assignments must be carried forward. A model's completion record includes
+whether the matching cohort is complete on its peer.
+
+A forced container stop can leave its run key in the
+`remnant-capture-run-locks` Modal Dict. Look up the key
+`<model>/<stage>/<run-id>` with `modal dict get`. Check that its recorded
+function call has terminated and its allocation deadline has elapsed before
+removing that individual key using `modal.Dict.from_name(...).pop(key)` and
+resuming. Leave other keys intact. Each attempt records the exact model,
+source bundle, image and prior qualification runs.

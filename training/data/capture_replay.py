@@ -5,6 +5,7 @@ Author: Winston Cai.
 
 from __future__ import annotations
 
+from pathlib import Path
 
 import torch
 
@@ -113,7 +114,8 @@ def iterate_v4_layer(root, prompts, layer, math):
     from .capture_archive import Archive
 
     for prompt in prompts:
-        with Archive(root, prompt["trajectory"]) as archive:
+        snapshot = Path(root) / prompt["archive"] if "archive" in prompt else None
+        with Archive(root, prompt["trajectory"], snapshot=snapshot) as archive:
             for layers in archive.read(prompt["rid"], only_layer=layer).values():
                 state, _ = v4_state(layers[layer], math)
                 split = prompt["split"]
