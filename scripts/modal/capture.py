@@ -230,7 +230,9 @@ def parse_args(argv=None):
             cmd.add_argument("--compute-baseline-usd", type=Decimal, required=True,
                              help="workspace ephemeral compute before the first pilot attempt")
             cmd.add_argument("--spent-floor-usd", type=Decimal, default=Decimal(0),
-                             help="conservative lower bound for prior pilot spend during billing lag")
+                             help="conservative lower bound for prior spend in this workspace during billing lag")
+            cmd.add_argument("--prior-workspaces-usd", type=Decimal, default=Decimal(0),
+                             help="total pilot spend in previously used workspaces")
             continue
         if stage == "prepare":
             source = cmd.add_mutually_exclusive_group(required=True)
@@ -1299,6 +1301,14 @@ def finalize_pilot_ledger(path, saved):
     write_json(path, ledger)
 
 
+def pilot_total_spend(metered, baseline, floor, prior_workspaces):
+    if any(not amount.is_finite() or amount < 0 for amount in (
+        metered, baseline, floor, prior_workspaces,
+    )) or metered < baseline:
+        raise ValueError("invalid pilot compute billing baseline or spend floor")
+    return prior_workspaces + max(metered - baseline, floor)
+
+
 def pilot_worker_seconds(rates, spent=Decimal(0)):
     if not spent.is_finite() or spent < 0:
         raise ValueError("prior pilot spend must be finite and nonnegative")
@@ -1373,11 +1383,8 @@ def submit(args, context):
     if args.stage == "native-pilot":
         rates, bill = pilot_account(args.profile)
         metered = Decimal(bill["metered_cost_breakdown"]["ephemeral_apps"])
-        if any(not amount.is_finite() or amount < 0 for amount in (
-            metered, args.compute_baseline_usd, args.spent_floor_usd,
-        )) or metered < args.compute_baseline_usd:
-            raise ValueError("invalid pilot compute billing baseline or spend floor")
-        spent = max(metered - args.compute_baseline_usd, args.spent_floor_usd)
+        spent = pilot_total_spend(metered, args.compute_baseline_usd, args.spent_floor_usd,
+                                  args.prior_workspaces_usd)
         args.pilot_worker_seconds, hourly = pilot_worker_seconds(rates, spent)
         args.pilot_prior_spend = str(spent)
         existing_pilot_image(args.cached_image_id)

@@ -25,6 +25,15 @@ class CaptureTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_native_pilot_carries_cost_across_workspaces(self):
+        for metered, floor, expected in (("0.15", "0", "8.75"), ("0.15", "0.35", "8.95")):
+            spend = capture.pilot_total_spend(
+                Decimal(metered), Decimal("0"), Decimal(floor), Decimal("8.60"),
+            )
+            self.assertEqual(spend, Decimal(expected))
+        with self.assertRaises(ValueError):
+            capture.pilot_total_spend(Decimal("1"), Decimal("2"), Decimal(0), Decimal(0))
+
     def test_native_pilot_rates_and_cancellation(self):
         rates = dict(gpu_hour_cost_h200="4.54", cpu_hour_cost="0.04730", mem_gib_hour_cost="0.008")
         seconds, hourly = capture.pilot_worker_seconds(rates)
