@@ -227,6 +227,10 @@ def parse_args(argv=None):
             cmd.add_argument("--run-id", type=checked_id, required=True)
             cmd.add_argument("--cached-image-id", required=True)
             cmd.add_argument("--profile", required=True, type=checked_id)
+            cmd.add_argument("--compute-baseline-usd", type=Decimal, required=True,
+                             help="workspace ephemeral compute before the first pilot attempt")
+            cmd.add_argument("--spent-floor-usd", type=Decimal, default=Decimal(0),
+                             help="conservative lower bound for prior pilot spend during billing lag")
             continue
         if stage == "prepare":
             source = cmd.add_mutually_exclusive_group(required=True)
@@ -1017,6 +1021,9 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                 raise ValueError("paired model has a different cohort or conflicting reserve assignments")
     if args.stage == "interaction":
         record.update(screen_id=args.screen_id, prefix_check_id=args.prefix_check_id)
+    if args.stage == "native-pilot":
+        record.update(timeout_s=args.pilot_worker_seconds, prior_pilot_spend=args.pilot_prior_spend,
+                      worker_deadline=args.worker_deadline, admission_deadline=args.admission_deadline)
     if previous is None:
         root.mkdir(parents=True, exist_ok=False)
     attempt.mkdir()
@@ -1292,14 +1299,16 @@ def finalize_pilot_ledger(path, saved):
     write_json(path, ledger)
 
 
-def pilot_worker_seconds(rates):
+def pilot_worker_seconds(rates, spent=Decimal(0)):
+    if not spent.is_finite() or spent < 0:
+        raise ValueError("prior pilot spend must be finite and nonnegative")
     gpu, cpu, memory = (Decimal(rates[k]) for k in (
         "gpu_hour_cost_h200", "cpu_hour_cost", "mem_gib_hour_cost",
     ))
     if any(not rate.is_finite() or rate <= 0 for rate in (gpu, cpu, memory)):
         raise ValueError("live H200, CPU and memory rates must be finite and positive")
     hourly = 4 * gpu + CPU_CORES * cpu + Decimal(MEMORY_MIB) / 1024 * memory
-    seconds = min(PILOT_WALL, int((PILOT_CAP - PILOT_PREP - PILOT_MARGIN) * 3600 / hourly))
+    seconds = min(PILOT_WALL, int((PILOT_CAP - spent - PILOT_PREP - PILOT_MARGIN) * 3600 / hourly))
     if seconds <= PILOT_DRAIN + 600:
         raise ValueError("budget cannot cover startup and drain with the quoted resources")
     return seconds, hourly
@@ -1353,10 +1362,18 @@ def submit(args, context):
 
     image_identity = build_context(context, modal.__version__)
     if args.stage == "native-pilot":
-        args.pilot_worker_seconds, hourly = pilot_worker_seconds(pilot_account(args.profile)[0])
+        rates, bill = pilot_account(args.profile)
+        metered = Decimal(bill["metered_cost_breakdown"]["ephemeral_apps"])
+        if any(not amount.is_finite() or amount < 0 for amount in (
+            metered, args.compute_baseline_usd, args.spent_floor_usd,
+        )) or metered < args.compute_baseline_usd:
+            raise ValueError("invalid pilot compute billing baseline or spend floor")
+        spent = max(metered - args.compute_baseline_usd, args.spent_floor_usd)
+        args.pilot_worker_seconds, hourly = pilot_worker_seconds(rates, spent)
+        args.pilot_prior_spend = str(spent)
         existing_pilot_image(args.cached_image_id)
         print(json.dumps(dict(worker_max_seconds=args.pilot_worker_seconds, hourly=str(hourly),
-                              workspace=args.profile)), flush=True)
+                              prior_pilot_spend=str(spent), workspace=args.profile)), flush=True)
         image = modal.Image.from_id(args.cached_image_id).add_local_dir(
             context / "source", "/opt/remnant-capture", copy=False,
         )

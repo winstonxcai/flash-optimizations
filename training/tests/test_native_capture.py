@@ -9,6 +9,7 @@ import time
 import sys
 import tempfile
 import unittest
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -155,6 +156,29 @@ class NativeCaptureTests(unittest.TestCase):
             pages.gather(2, [65])
         module.native_clear_pages(allocator)
         self.assertEqual(module._CAPTURE.native_pages.page_count, 0)
+
+    def test_native_logical_positions_follow_eager_decode_copy(self):
+        module = self.load_observer()
+        observer = module.Observer.__new__(module.Observer)
+        observer.native_token_pool = SimpleNamespace(
+            req_to_token=torch.tensor([[256, 257, 258, 259, 512, 513, 514, 515]])
+        )
+
+        @dataclass
+        class EagerBatch:
+            req_pool_indices: torch.Tensor
+
+        scheduled = EagerBatch(torch.tensor([0]))
+        executed = replace(scheduled)
+        self.assertEqual(observer.native_logical_positions(executed, 0, 7, [128, 64, 128]),
+                         [1, 0, 1])
+        self.assertFalse(hasattr(scheduled, "_remnant_capture_logical_maps"))
+        # A later request can rebind one logical row to another canonical page.
+        observer.native_token_pool.req_to_token[0, :4] += 512
+        executed = replace(scheduled)
+        self.assertEqual(observer.native_logical_positions(executed, 0, 7, [192]), [0])
+        with self.assertRaisesRegex(RuntimeError, "outside the live request"):
+            observer.native_logical_positions(executed, 0, 7, [64])
 
     def test_native_zero_decode_and_archive_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

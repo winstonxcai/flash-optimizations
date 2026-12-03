@@ -1190,7 +1190,7 @@ python -m training.data.capture_cohort native-pilot "$INDEX" "$COHORT" \
   --token-audit "$V4_TOKEN_AUDIT"
 
 MODAL_PROFILE="$PILOT_PROFILE" python -m scripts.modal.capture native-pilot \
-  --profile "$PILOT_PROFILE" \
+  --profile "$PILOT_PROFILE" --compute-baseline-usd "$PRE_PILOT_COMPUTE" \
   --parquet "$PARQUET" --cohort "$COHORT" --run-id "$RUN_ID" \
   --cached-image-id "$AUTHORIZED_IMAGE_ID"
 ```
@@ -1200,7 +1200,9 @@ The image must already be accessible to that workspace. The launcher
 mounts the pinned observer sources on it and checks the CPU image, inputs, and
 checkpoint before requesting GPUs. It reads live rates and caps one worker at
 75 minutes including startup and drain, shortened if necessary for a $30
-additional compute budget. The allocation uses zero retries. The final three
+additional compute budget. For a manually authorized retry, reuse the original
+workspace compute baseline and pass any unposted spend floor in
+`--spent-floor-usd`. Each allocation uses zero automatic retries. The final three
 minutes are reserved for closing admission and draining outstanding requests.
 The result volume stores archive receipts and the per-prompt ledger. For a
 hard interruption, start from the committed receipts and count outstanding

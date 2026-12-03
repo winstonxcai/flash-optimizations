@@ -34,6 +34,12 @@ class CaptureTest(unittest.TestCase):
         self.assertLess(expensive, seconds)
         self.assertLessEqual(Decimal(expensive) * Decimal("23.1832") / 3600
                              + capture.PILOT_MARGIN + capture.PILOT_PREP, 30)
+        retry_seconds, _ = capture.pilot_worker_seconds(rates, Decimal("4.40"))
+        self.assertLess(retry_seconds, seconds)
+        self.assertLessEqual(Decimal(retry_seconds) * hourly / 3600 + Decimal("4.40")
+                             + capture.PILOT_MARGIN + capture.PILOT_PREP, 30)
+        with self.assertRaises(ValueError):
+            capture.pilot_worker_seconds(rates, Decimal("29"))
         worker = Mock()
         worker.spawn.return_value.object_id = "fc-pilot"
         worker.spawn.return_value.get.side_effect = TimeoutError
