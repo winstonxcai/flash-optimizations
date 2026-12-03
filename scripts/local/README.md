@@ -1202,7 +1202,8 @@ checkpoint before requesting GPUs. It reads live rates and caps one worker at
 75 minutes including startup and drain, shortened if necessary for a $30
 additional compute budget. For a manually authorized retry, reuse the original
 workspace compute baseline and pass any unposted spend floor in
-`--spent-floor-usd`. Each allocation uses zero automatic retries. The final three
+`--spent-floor-usd`. The GPU app is detached so a client connection loss leaves the worker's own
+deadline in force. Each allocation uses zero application retries. The final three
 minutes are reserved for closing admission and draining outstanding requests.
 The result volume stores archive receipts and the per-prompt ledger. For a
 hard interruption, start from the committed receipts and count outstanding

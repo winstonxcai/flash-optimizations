@@ -1348,9 +1348,18 @@ def run_capped_worker(worker, args, identity, results, locks):
     args.worker_deadline = start_wall + args.pilot_worker_seconds
     args.admission_deadline = args.worker_deadline - PILOT_DRAIN
     call = worker.spawn(args, identity, results, locks)
+    from modal.exception import ConnectionError as ModalConnectionError
+
     try:
         print(json.dumps(dict(call_id=call.object_id, budget_deadline=args.worker_deadline)), flush=True)
-        return call.get(timeout=max(0, args.worker_deadline - time.time()))
+        # A read timeout or short transport outage does not justify cancelling
+        # an active worker. Poll the same call and keep the absolute cutoff.
+        while (remaining := args.worker_deadline - time.time()) > 0:
+            try:
+                return call.get(timeout=min(20, remaining))
+            except (TimeoutError, ModalConnectionError):
+                continue
+        raise TimeoutError("pilot reached its absolute compute deadline")
     except BaseException:
         # The server-configured timeout also protects caller disconnects.
         call.cancel(terminate_containers=True)
@@ -1406,6 +1415,8 @@ def submit(args, context):
             memory=(MEMORY_MIB, MEMORY_MIB) if args.stage == "native-pilot" else MEMORY_MIB,
             timeout=args.pilot_worker_seconds if args.stage == "native-pilot" else args.timeout_minutes * 60,
             max_containers=1, retries=0,
+            **({"single_use_containers": True, "scaledown_window": 2}
+               if args.stage == "native-pilot" else {}),
         )(gpu_worker)
         if args.stage == "audit":
             audit_cpu = app.function(
@@ -1416,7 +1427,7 @@ def submit(args, context):
             timeout=60, cpu=1, memory=512, retries=0,
         )(check_run)
 
-    with modal.enable_output(), app.run():
+    with modal.enable_output(), app.run(detach=args.stage == "native-pilot"):
         model_details = cpu_prepare.remote(args, image_identity, writable_inputs)
         result = dict(
             model=args.model, model_details=model_details, image_id=image.object_id,

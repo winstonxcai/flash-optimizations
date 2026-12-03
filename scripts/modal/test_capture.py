@@ -43,13 +43,17 @@ class CaptureTest(unittest.TestCase):
         worker = Mock()
         worker.spawn.return_value.object_id = "fc-pilot"
         worker.spawn.return_value.get.side_effect = TimeoutError
-        with patch.object(capture.time, "time", side_effect=[100, 120]):
+        with patch.object(capture.time, "time", side_effect=[100, 120, 4601]):
             args = SimpleNamespace(pilot_worker_seconds=seconds)
             with self.assertRaises(TimeoutError):
                 capture.run_capped_worker(worker, args, {}, None, None)
         self.assertEqual(args.worker_deadline, 4600)
         self.assertEqual(args.admission_deadline, 4420)
-        worker.spawn.return_value.get.assert_called_once_with(timeout=4480)
+        worker.spawn.return_value.get.assert_called_once_with(timeout=20)
+        worker.spawn.return_value.get.side_effect = [TimeoutError(), {"status": "complete"}]
+        with patch.object(capture.time, "time", side_effect=[100, 120, 140]):
+            self.assertEqual(capture.run_capped_worker(worker, args, {}, None, None),
+                             {"status": "complete"})
         worker.spawn.return_value.cancel.assert_called_once_with(terminate_containers=True)
 
     def test_screen_defaults_and_qualification(self):
