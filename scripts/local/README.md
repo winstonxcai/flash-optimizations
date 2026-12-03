@@ -1216,6 +1216,19 @@ python -m scripts.modal.capture interaction --gpu "$GPU" --concurrency "$SCREEN_
   --run-id "$INTERACTION_ID" --timeout-minutes "$INTERACTION_MINUTES"
 ```
 
+For the V4 prefill-boundary diagnostic, use the same trajectory with a cold
+second-turn replay and a warm seed containing exactly 81,920 tokens. This
+keeps only the shared prefix through the cold chunk boundary. The comparison
+requires identical second-turn input IDs and fixed continuation tokens, an
+81,920-token device hit, and one 7,025-token final prefill batch in each arm.
+It writes per-layer query, cache-row and Native output differences to
+`boundary-comparison.json`.
+
+```bash
+python -m scripts.modal.capture prefix-check --run-id "$BOUNDARY_ID" \
+  --match-prefill-boundary 81920 --timeout-minutes 16
+```
+
 Run interaction once per hardware type using its own screen and the same
 prefix check. Use C8 if both screens pass there. For a C4 comparison, first
 measure H200 C4 with `screen --ladder 4`. The 128-prompt interaction workload

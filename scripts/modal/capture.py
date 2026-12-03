@@ -224,6 +224,9 @@ def parse_args(argv=None):
         cmd.add_argument("--concurrency", type=int, default=CONCURRENCY)
         if stage == "screen":
             cmd.add_argument("--ladder", type=concurrency_ladder)
+        if stage == "prefix-check":
+            cmd.add_argument("--match-prefill-boundary", type=int,
+                             help="compare the same final prefill chunk using a truncated warm seed")
         if stage in ("audit", "performance", "full"):
             cmd.add_argument("--prefix-reuse", choices=("off", "trajectory"), default="off")
         if stage == "interaction":
@@ -253,8 +256,12 @@ def parse_args(argv=None):
                              else getattr(args, "prefix_reuse", "off"))
         if args.prefix_reuse == "trajectory" and args.stage in ("audit", "performance", "full") and not args.interaction_id:
             parser.error("trajectory qualification needs --interaction-id")
-        if args.stage == "prefix-check" and (args.gpu == "h200" or args.concurrency != 2):
-            parser.error("prefix-check uses H100 at C2")
+        if args.stage == "prefix-check":
+            if args.gpu == "h200" or args.concurrency != 2:
+                parser.error("prefix-check uses H100 at C2")
+            boundary = args.match_prefill_boundary
+            if boundary is not None and (not 0 < boundary < CONTEXT or boundary % 8192):
+                parser.error("--match-prefill-boundary must be a positive multiple of the V4 8192-token chunk size")
         if args.stage == "interaction" and args.concurrency < args.common_concurrency:
             parser.error("--concurrency must cover --common-concurrency")
         if not 1 <= args.concurrency <= 32:
@@ -571,6 +578,82 @@ def check_fixed_pair(root, reference, trial, *, first_only=False):
                 torch.testing.assert_close(a["output"].float(), b["output"].float(), atol=0.02, rtol=0.02)
 
 
+def prefill_batches(log, offset):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        return [
+            [int(new), int(cached)]
+            for new, cached in re.findall(
+                rb"Prefill batch, #new-seq: 1, #new-token: (\d+), #cached-token: (\d+)",
+                stream.read(),
+            )
+        ]
+
+
+def check_boundary_requests(summaries, boundary):
+    cold, = summaries["boundary-cold"]["requests"]
+    seed, warm = summaries["boundary-warm"]["requests"]
+    prompt_tokens = cold["usage"]["prompt_tokens"]
+    chunk_tokens = prompt_tokens - boundary
+    if (any(cold[k] != warm[k] for k in ("rid", "usage", "fixed_token_id", "input_token_sha256"))
+            or not 0 < chunk_tokens <= 8192):
+        raise ValueError("boundary check needs the same fixed reply and a single final prefill chunk")
+    if (cold["cached_tokens"] != 0 or cold["prefilled_tokens"] != prompt_tokens
+            or seed["cached_tokens"] != 0 or seed["prefilled_tokens"] != boundary
+            or seed["usage"]["prompt_tokens"] != boundary
+            or warm["cached_tokens"] != boundary or warm["prefilled_tokens"] != chunk_tokens
+            or warm["shared_prefix_tokens"] < boundary):
+        raise ValueError("observed V4 cache hits do not reproduce the selected prefill boundary")
+    earlier_batches = [[8192, 0]] * (boundary // 8192)
+    cold_batches = summaries["boundary-cold"]["prefill_batches"]
+    warm_batches = summaries["boundary-warm"]["prefill_batches"]
+    if cold_batches != earlier_batches + [[chunk_tokens, 0]] or warm_batches != earlier_batches + [[chunk_tokens, boundary]]:
+        raise ValueError(f"final prefill batches did not match: cold={cold_batches}, warm={warm_batches}")
+    return cold, warm, chunk_tokens
+
+
+def compare_prefill_boundary(root, summaries, boundary):
+    import torch
+    from training.data.capture_archive import Archive, compare_bytes
+
+    cold, warm, chunk_tokens = check_boundary_requests(summaries, boundary)
+
+    def read(label, request):
+        snapshot, = (root / label / "snapshots").glob("*.sqlite3")
+        with Archive(root, request["trajectory"], snapshot=snapshot) as archive:
+            return archive.read(request["rid"])[0]
+
+    cold_layers, warm_layers = read("boundary-cold", cold), read("boundary-warm", warm)
+    if cold_layers.keys() != warm_layers.keys():
+        raise ValueError("fixed boundary captures disagree on observed layers")
+    layers = {}
+    for layer, a in cold_layers.items():
+        b = warm_layers[layer]
+        if a["position"] != b["position"]:
+            raise ValueError(f"fixed boundary decode position changed at layer {layer}")
+        ai = a["logical"].argsort(stable=True)
+        bi = b["logical"].argsort(stable=True)
+        raw_fields = ("logical", "raw", "native", "frequencies")
+        row_bytes = all(compare_bytes(a[field][ai], b[field][bi]) for field in raw_fields)
+        x, y = a["output"].float(), b["output"].float()
+        difference = x - y
+        layers[str(layer)] = dict(
+            c4_rows_equal=row_bytes, query_equal=compare_bytes(a["q"], b["q"]),
+            swa_equal=compare_bytes(a["swa"], b["swa"]),
+            output_equal=compare_bytes(a["output"], b["output"]),
+            max_abs_output_delta=float(difference.abs().max()),
+            relative_l2_output_delta=float(difference.norm() / x.norm()),
+            outside_tolerance=int((~torch.isclose(x, y, atol=0.02, rtol=0.02)).sum()),
+        )
+    return dict(
+        cached_tokens=boundary, matched_final_prefill_tokens=chunk_tokens,
+        prompt_tokens=cold["usage"]["prompt_tokens"], fixed_token_id=cold["fixed_token_id"],
+        outputs_equal=all(row["output_equal"] for row in layers.values()),
+        outputs_within_tolerance=all(row["outside_tolerance"] == 0 for row in layers.values()),
+        layers=layers,
+    )
+
+
 def project_capture(summary, first_count=None, later_count=None):
     if first_count is None and later_count is None:
         population = summary.get("population")
@@ -775,7 +858,7 @@ def audit_archive(args, identity, volume):
 
 
 def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, deadline, groups, concurrency,
-              *, prefix_reuse=None, fixed_continuation=False, flush_before_turn=None):
+              *, prefix_reuse=None, fixed_continuation=False, flush_before_turn=None, seed_prefix_tokens=None):
     from training.data.run_capture import run
 
     boot_record = read_json(boot / "boot.json")
@@ -787,6 +870,7 @@ def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, de
         timeout=600, drain_timeout=120,
         prefix_reuse=args.prefix_reuse if prefix_reuse is None else prefix_reuse,
         fixed_continuation=fixed_continuation, flush_before_turn=flush_before_turn,
+        seed_prefix_tokens=seed_prefix_tokens,
     )
     if not run(trial, publish=None if publisher is None else publisher.publish,
                deadline=deadline, groups=groups):
@@ -819,6 +903,12 @@ def capture_profiles(args, identity):
     if args.stage == "screen":
         return [("screen", concurrency, [(f"c{c}", c, 1, {}) for c in args.ladder])]
     if args.stage == "prefix-check":
+        if args.match_prefill_boundary is not None:
+            return [("prefix-check", 2, [
+                ("boundary-cold", 2, 1, dict(prefix_reuse="off", fixed_continuation=True)),
+                ("boundary-warm", 2, 1, dict(fixed_continuation=True,
+                                             seed_prefix_tokens=args.match_prefill_boundary)),
+            ])]
         return [("prefix-check", 2, [
             ("cold", 2, 1, dict(prefix_reuse="off", fixed_continuation=True)),
             ("cold-repeat", 2, 1, dict(prefix_reuse="off", fixed_continuation=True)),
@@ -870,6 +960,8 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
         groups = engineering_groups(manifest, 4, 32)
         if args.stage == "prefix-check":
             groups = [groups[len(groups) // 2]]
+            if args.match_prefill_boundary is not None:
+                groups = [groups[0][:2]]
     record = dict(
         identity=identity, attempt=attempt_name, stage=args.stage, replacements=replacements,
         status="running", started_ns=time.time_ns(), timeout_s=args.timeout_minutes * 60,
@@ -939,11 +1031,19 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                             if publisher is not None and previous is not None:
                                 _, active = publisher.recover(archive)
                                 publisher.prune_unreferenced(active)
-                            trial_groups = [groups[0][:1]] if name == "cold-repeat" else groups
+                            trial_groups = groups
+                            if name == "cold-repeat":
+                                trial_groups = [groups[0][:1]]
+                            if name == "boundary-cold":
+                                trial_groups = [groups[0][1:]]
+                            log_offset = log.stat().st_size if name.startswith("boundary-") else None
                             summary = summaries[name] = run_trial(
                                 args, parquet, cohort, boot, attempt / f"{name}.json",
                                 quota, publisher, archive, deadline, trial_groups, client_concurrency, **options,
                             )
+                            if log_offset is not None:
+                                summary["prefill_batches"] = prefill_batches(log, log_offset)
+                                write_json(attempt / f"{name}.json", summary)
                             if name in ("cold-repeat", "warm", "eviction"):
                                 check_fixed_pair(root, ("cold", summaries["cold"]["requests"]),
                                                  (name, summary["requests"]), first_only=name == "cold-repeat")
@@ -976,7 +1076,12 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                             or (mode == "interaction-common" and not decision["passed"])
                             or (mode != "interaction-common" and decision["passed"])):
                         break
-            if args.stage == "prefix-check":
+            if args.stage == "prefix-check" and args.match_prefill_boundary is not None:
+                record["matched_prefill_boundary"] = compare_prefill_boundary(
+                    root, summaries, args.match_prefill_boundary,
+                )
+                write_json(attempt / "boundary-comparison.json", record["matched_prefill_boundary"])
+            elif args.stage == "prefix-check":
                 check_prefix_replay(summaries)
                 write_json(root / "qualified.json", dict(
                     stage="prefix-check", passed=True, identity=identity, attempt=attempt_name,
@@ -1132,6 +1237,8 @@ def submit(args, context):
                 prefix_reuse=args.prefix_reuse,
                 interaction_id=getattr(args, "interaction_id", None),
             )
+            if getattr(args, "match_prefill_boundary", None) is not None:
+                identity["match_prefill_boundary"] = args.match_prefill_boundary
             check_cpu.remote(args, identity)
             result = gpu.remote(args, identity, results, locks)
             if args.stage == "audit":

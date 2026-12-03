@@ -91,6 +91,28 @@ class CaptureTest(unittest.TestCase):
         ]))
         self.assertEqual(peak, ("interaction-c4", 4, [("warm-c4", 4, 1, {})]))
 
+    def test_matched_prefill_checks_device_hit_and_last_chunk(self):
+        args = capture.parse_args(["prefix-check", "--run-id", "boundary", "--timeout-minutes", "16",
+                                   "--match-prefill-boundary", "81920"])
+        boot, = capture.capture_profiles(args, {})
+        self.assertEqual(boot[2][1][3]["seed_prefix_tokens"], 81920)
+        cold = dict(rid="turn2", usage={"prompt_tokens": 88945}, fixed_token_id=44388,
+                    input_token_sha256="same-input", cached_tokens=0, prefilled_tokens=88945)
+        seed = dict(usage={"prompt_tokens": 81920}, cached_tokens=0, prefilled_tokens=81920)
+        warm = dict(cold, cached_tokens=81920, prefilled_tokens=7025, shared_prefix_tokens=88214)
+        first_batches = [[8192, 0]] * 10
+        summaries = {
+            "boundary-cold": dict(requests=[cold], prefill_batches=first_batches + [[7025, 0]]),
+            "boundary-warm": dict(requests=[seed, warm], prefill_batches=first_batches + [[7025, 81920]]),
+        }
+        self.assertEqual(capture.check_boundary_requests(summaries, 81920), (cold, warm, 7025))
+        log = self.root / "server.log"
+        log.write_text("[TP0] Prefill batch, #new-seq: 1, #new-token: 7025, #cached-token: 81920, rest\n")
+        self.assertEqual(capture.prefill_batches(log, 0), [[7025, 81920]])
+        summaries["boundary-warm"]["prefill_batches"][-1] = [881, 88064]
+        with self.assertRaisesRegex(ValueError, "final prefill batches did not match"):
+            capture.check_boundary_requests(summaries, 81920)
+
     def test_wrong_fork_pin_and_tampered_image_are_rejected(self):
         hook = self.root / "hook.py"
         hook.write_text("original")

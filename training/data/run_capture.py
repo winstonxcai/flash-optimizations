@@ -113,8 +113,13 @@ def flush(endpoint, deadline):
                   timeout=(15, time_left(60, deadline))).raise_for_status()
 
 
-def fixed_reply(endpoint, request, token, deadline):
+def fixed_reply(endpoint, request, token, deadline, *, seed_prefix_tokens=None):
     tokens = rendered_tokens(endpoint, request, time_left(120, deadline))
+    if seed_prefix_tokens is not None:
+        if not 0 < seed_prefix_tokens < len(tokens):
+            raise ValueError("seed prefix must end within the rendered first prompt")
+        tokens = tokens[:seed_prefix_tokens]
+    token_digest = hashlib.sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest()
     start = time.monotonic()
     response = requests.post(endpoint + "/generate", json={
         "input_ids": tokens, "rid": request["rid"], "cache_salt": request["cache_salt"],
@@ -127,7 +132,8 @@ def fixed_reply(endpoint, request, token, deadline):
     if record["output_ids"] != [token, token] or meta["finish_reason"]["type"] != "length":
         raise ValueError("fixed-continuation probe did not execute the designated decode token")
     return dict(usage=dict(prompt_tokens=meta["prompt_tokens"], completion_tokens=2),
-                finish="length", fixed_token_id=token, elapsed_s=time.monotonic() - start,
+                finish="length", fixed_token_id=token, input_token_sha256=token_digest,
+                elapsed_s=time.monotonic() - start,
                 first_output_s=None)
 
 
@@ -241,6 +247,11 @@ def run(args, *, publish=None, deadline=None, groups=None):
     if prefix_policy == "trajectory" and not paged:
         raise ValueError("trajectory reuse needs a server with raw prefix capture enabled")
     fixed = getattr(args, "fixed_continuation", False)
+    seed_prefix_tokens = getattr(args, "seed_prefix_tokens", None)
+    if seed_prefix_tokens is not None and (
+        not fixed or prefix_policy != "trajectory" or any(len(group) < 2 for group in groups)
+    ):
+        raise ValueError("a truncated seed requires a multi-turn fixed replay with trajectory reuse")
     audit_rows = args.stage == "audit" or boot.get("all_ranks", False)
     numerical_check = args.stage in ("audit", "prefix-check")
     reference = v4_reference(args.reference) if args.family == "dsv4" and numerical_check else None
@@ -250,6 +261,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
         "server_source": args.server_source, "manifest": hashlib.sha256(manifest_bytes).hexdigest(),
         "quota": args.positions, "stage": args.stage, "concurrency": args.concurrency,
         "phase": boot["phase"], "prefix_reuse": prefix_policy,
+        "seed_prefix_tokens": seed_prefix_tokens,
         "server_command": boot["command"],
         "flashmla_source": boot["pins"]["flashmla"],
         "devices": [{k: d[k] for k in ("name", "capacity_bytes")} for d in boot["devices"]],
@@ -313,8 +325,9 @@ def run(args, *, publish=None, deadline=None, groups=None):
                     marker = "more" if keep else "last"
                     request_id += f"-{salt}-{marker}" + ("-fixed" if fixed else "")
                     request.update(rid=request_id, cache_salt=salt)
+                seed = seed_prefix_tokens if index == 0 else None
                 if fixed:
-                    item.update(fixed_reply(args.endpoint, request, fixed_token, deadline))
+                    item.update(fixed_reply(args.endpoint, request, fixed_token, deadline, seed_prefix_tokens=seed))
                 else:
                     item.update(generate(args.endpoint, request, time_left(args.timeout, deadline)))
                 item["cached_tokens"] = (item["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
@@ -322,7 +335,8 @@ def run(args, *, publish=None, deadline=None, groups=None):
                 tokens = rendered_lengths.get((prompt["trajectory"], prompt["turn"]))
                 if tokens is not None:
                     item["shared_prefix_tokens"], item["rendered_prompt_tokens"] = tokens
-                    if tokens[1] != item["usage"]["prompt_tokens"]:
+                    expected_prompt_tokens = tokens[1] if seed is None else seed
+                    if expected_prompt_tokens != item["usage"]["prompt_tokens"]:
                         raise ValueError("rendered token audit disagrees with generation usage")
                 item.update(expected)
                 if args.positions:
