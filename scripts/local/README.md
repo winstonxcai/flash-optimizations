@@ -1170,6 +1170,42 @@ respective projections. The full run projects GPU-days only from an
 uninterrupted 500-prompt measurement.
 Resumed runs report the last attempt's rate and number of fresh prompts.
 
+
+### Budget-capped four-H200 Native pilot
+
+The pilot uses 40 frozen trajectories and up to 500 natural replies. It keeps
+the Native radix cache enabled and records one position across all 21 C4 layers.
+The page shadow follows the full allocator's releases. This path requires the
+non-compacting 256-token V4 allocator and a dedicated capture server. Missing
+raw rows, failed replay, or request retraction invalidate the capture attempt.
+
+Build the pilot cohort on CPU with the frozen top-100K index and offline V4
+token audit. An all-rank audit runs on the first five selected prompts in the
+same boot. After the audit, only the owning rank retains raw rows for its
+layers. Each completed prompt is committed as a verified archive record,
+including a separate zero-decode status for natural replies without a sample.
+
+```bash
+python -m training.data.capture_cohort native-pilot "$INDEX" "$COHORT" \
+  --token-audit "$V4_TOKEN_AUDIT"
+
+MODAL_PROFILE="$PILOT_PROFILE" python -m scripts.modal.capture native-pilot \
+  --profile "$PILOT_PROFILE" \
+  --parquet "$PARQUET" --cohort "$COHORT" --run-id "$RUN_ID" \
+  --cached-image-id "$AUTHORIZED_IMAGE_ID"
+```
+
+Set the same workspace in the environment and CLI argument for the whole run.
+The image must already be accessible to that workspace. The launcher
+mounts the pinned observer sources on it and checks the CPU image, inputs, and
+checkpoint before requesting GPUs. It reads live rates and caps one worker at
+75 minutes including startup and drain, shortened if necessary for a $30
+additional compute budget. The allocation uses zero retries. The final three
+minutes are reserved for closing admission and draining outstanding requests.
+The result volume stores archive receipts and the per-prompt ledger. For a
+hard interruption, start from the committed receipts and count outstanding
+ledger entries without receipts as interrupted.
+
 #### V4 concurrency screen
 
 The screen tests where usable one-position capture throughput peaks before

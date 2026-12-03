@@ -6,6 +6,7 @@ Author: Winston Cai.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -18,13 +19,14 @@ import sys
 import tempfile
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 from scripts.model_profiles import check_model_cache, model_profile
 from scripts.modal.serving_runtime import running_server
-from training.data.capture_cohort import DATASET_REVISION, DATASET_SHA256
+from training.data.capture_cohort import DATASET_REVISION, DATASET_SHA256, check_native_pilot
 from training.data.capture_server import IMAGE_MANIFEST, UPSTREAM, git, source_pins
 
 REPO = Path(__file__).resolve().parents[2]
@@ -50,6 +52,11 @@ CONCURRENCY = 2
 CPU_CORES = 24
 MEMORY_MIB = 262144
 PORT = 30312
+PILOT_CAP = Decimal("30")
+PILOT_PREP = Decimal("1")
+PILOT_MARGIN = Decimal("2.32")
+PILOT_WALL = 75 * 60
+PILOT_DRAIN = 3 * 60
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
 
@@ -211,9 +218,16 @@ def parse_args(argv=None):
         compare.add_argument(f"--{gpu}-performance", type=Path, required=True)
         compare.add_argument(f"--{gpu}-usd-per-hour", type=float, required=True,
                              help="Measured or quoted allocation rate including CPU and RAM")
-    for stage in ("prepare", "audit", "performance", "full", "screen", "prefix-check", "interaction"):
+    for stage in ("prepare", "audit", "performance", "full", "screen", "prefix-check", "interaction", "native-pilot"):
         cmd = stages.add_parser(stage, allow_abbrev=False)
         cmd.add_argument("--model", choices=GPUS, default="dsv4")
+        if stage == "native-pilot":
+            cmd.add_argument("--parquet", type=Path, required=True)
+            cmd.add_argument("--cohort", type=Path, required=True)
+            cmd.add_argument("--run-id", type=checked_id, required=True)
+            cmd.add_argument("--cached-image-id", required=True)
+            cmd.add_argument("--profile", required=True, type=checked_id)
+            continue
         if stage == "prepare":
             source = cmd.add_mutually_exclusive_group(required=True)
             source.add_argument("--parquet", type=Path)
@@ -250,6 +264,14 @@ def parse_args(argv=None):
     if args.stage == "compare-hardware":
         if any(not math.isfinite(rate) or rate <= 0 for rate in (args.h100_usd_per_hour, args.h200_usd_per_hour)):
             parser.error("allocation rates must be finite and positive")
+        return args
+    if args.stage == "native-pilot":
+        if args.model != "dsv4" or not re.fullmatch(r"im-[A-Za-z0-9]+", args.cached_image_id):
+            parser.error("native-pilot requires dsv4 and a prepared Modal image ID")
+        args.gpu, args.concurrency, args.prefix_reuse = "h200", 8, "native"
+        args.download_parquet = False
+        args.cohort_sha256 = digest(args.cohort)
+        args.timeout_minutes = PILOT_WALL // 60
         return args
     if args.stage != "prepare":
         args.prefix_reuse = ("trajectory" if args.stage in ("interaction", "prefix-check")
@@ -296,6 +318,9 @@ def validate_inputs(parquet, cohort, cohort_hash):
     if (digest(cohort) != cohort_hash or manifest["dataset_revision"] != DATASET_REVISION
             or manifest["dataset_sha256"] != DATASET_SHA256 or digest(parquet) != DATASET_SHA256):
         raise ValueError("Parquet or frozen cohort hash/revision mismatch")
+    if manifest.get("native_pilot"):
+        check_native_pilot(manifest)
+        return manifest
     splits = manifest["splits"]
     if {key: sum(map(len, value["main"])) for key, value in splits.items()} != {
         "train": 400, "development": 50, "held_out": 50,
@@ -470,6 +495,8 @@ def prepare_remote(args, image_identity, writable_inputs=None):
         fetch_parquet(parquet)
         writable_inputs.commit()
     manifest = validate_inputs(parquet, cohort, args.cohort_sha256)
+    if args.stage == "native-pilot" and not manifest.get("native_pilot"):
+        raise ValueError("Native pilot requires the frozen 40-trajectory manifest")
     if args.stage == "full":
         paired_groups(manifest, args.replace_trajectory)
     return checkpoint
@@ -507,7 +534,8 @@ def verify_archives(publisher, summary, *, allow_preserved=False):
     from training.data.capture_archive import Archive, LAYERS
 
     records, snapshots = publisher.recover()
-    selected = {item["rid"] for item in summary["requests"]}
+    selected = {item["rid"] for item in summary["requests"]
+                if "pilot_status" not in summary or item.get("status") == "complete"}
     if not (selected <= records.keys() if allow_preserved else selected == records.keys()):
         raise ValueError("durable receipts differ from the selected requests")
     for snapshot in snapshots:
@@ -518,6 +546,10 @@ def verify_archives(publisher, summary, *, allow_preserved=False):
             for rid in selected.intersection(published):
                 layers = store.read(rid)
                 family = item["model_family"]
+                if published[rid].get("zero_decode"):
+                    if layers or published[rid].get("saved_positions") != 0:
+                        raise ValueError(f"zero-decode receipt carries a capture for {rid}")
+                    continue
                 if not layers or any(set(sample) != set(LAYERS[family]) or any(
                     record["q"].shape[0] != 64 or record["output"].shape[0] != 64
                     for record in sample.values()
@@ -858,7 +890,8 @@ def audit_archive(args, identity, volume):
 
 
 def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, deadline, groups, concurrency,
-              *, prefix_reuse=None, fixed_continuation=False, flush_before_turn=None, seed_prefix_tokens=None):
+              *, prefix_reuse=None, fixed_continuation=False, flush_before_turn=None, seed_prefix_tokens=None,
+              pilot=None):
     from training.data.run_capture import run
 
     boot_record = read_json(boot / "boot.json")
@@ -873,8 +906,8 @@ def run_trial(args, parquet, cohort, boot, output, quota, publisher, archive, de
         seed_prefix_tokens=seed_prefix_tokens,
     )
     if not run(trial, publish=None if publisher is None else publisher.publish,
-               deadline=deadline, groups=groups):
-        if args.stage not in ("screen", "interaction"):
+               deadline=deadline, groups=groups, pilot=pilot):
+        if args.stage not in ("screen", "interaction", "native-pilot"):
             raise RuntimeError(f"incomplete {output.stem}; inspect {output.name}")
     return read_json(output)
 
@@ -884,6 +917,8 @@ def gpu_worker(args, identity, results, locks):
 
     started = time.monotonic()
     deadline = started + args.timeout_minutes * 60 - 60
+    if args.stage == "native-pilot":
+        deadline = min(deadline, started + args.worker_deadline - time.time() - 25)
     root = run_root(args)
     lock_key = str(root.relative_to(RESULTS))
     attempt_name = f"attempt-{uuid4().hex}"
@@ -999,8 +1034,10 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                 flags = {"ordinary": ["--ordinary"], "audit": ["--audit"]}.get(mode, [])
                 if args.stage in ("screen", "interaction"):
                     flags.append("--measure-capture")
-                if args.stage == "prefix-check":
+                if args.stage in ("prefix-check", "native-pilot"):
                     flags.append("--all-ranks")
+                if args.stage == "native-pilot":
+                    flags.extend(["--prefix-reuse", "native"])
                 if args.prefix_reuse == "trajectory" or args.stage == "prefix-check":
                     flags.extend(["--prefix-reuse", "trajectory"])
                 command = [
@@ -1037,6 +1074,11 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                             if name == "boundary-cold":
                                 trial_groups = [groups[0][1:]]
                             log_offset = log.stat().st_size if name.startswith("boundary-") else None
+                            if args.stage == "native-pilot":
+                                options = dict(options, pilot=pilot_callbacks(
+                                    attempt, read_json(cohort), results.commit,
+                                    time.monotonic() + args.admission_deadline - time.time(),
+                                ))
                             summary = summaries[name] = run_trial(
                                 args, parquet, cohort, boot, attempt / f"{name}.json",
                                 quota, publisher, archive, deadline, trial_groups, client_concurrency, **options,
@@ -1105,6 +1147,17 @@ def run_gpu(args, identity, root, attempt_name, call_id, started, deadline, resu
                 else:
                     record["paired_complete"] = False
             record["status"] = "complete"
+            if args.stage == "native-pilot":
+                summary = summaries["native-pilot"]
+                saved, snapshots = verify_archives(
+                    PublishedArchives(root / "native-pilot", results.commit), summary,
+                )
+                record.update(status=summary["pilot_status"], usable_prompts=summary["usable"],
+                              completed_prompts=summary["completed"], zero_decode=summary["zero_decode"],
+                              bytes=sum(p.stat().st_size for p in snapshots),
+                              completed_ids=sorted(saved))
+                finalize_pilot_ledger(attempt / "ledger.json", saved)
+                record["peak_used_gib"] = read_json(attempt / "ledger.json")["peak_used_gib"]
             if comparison:
                 write_json(root / "qualified.json", dict(
                     stage="performance", passed=True, identity=identity, audit_id=args.audit_id,
@@ -1186,24 +1239,144 @@ def stage_inputs(args, inputs):
                 batch.put_file(local, remote)
 
 
+def pilot_callbacks(attempt, manifest, commit, admission_deadline):
+    path = attempt / "ledger.json"
+    audit, rest = check_native_pilot(manifest)
+    prompts = {
+        "capture1-" + hashlib.sha256(f'{p["trajectory"]}:{p["turn"]}'.encode()).hexdigest()[:24]:
+        dict(trajectory=p["trajectory"], turn=p["turn"], split=p["split"], status="unstarted")
+        for group in audit + rest for p in group
+    }
+    ledger = dict(prompts=prompts, progress=[], peak_used_gib=[0.] * 4)
+    lock = threading.Lock()
+    write_json(path, ledger)
+    commit()
+
+    def free_gib():
+        report = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.used", "--format=csv,noheader,nounits"],
+            text=True, timeout=3,
+        )
+        pairs = [tuple(map(int, line.split(","))) for line in report.splitlines()]
+        if len(pairs) != 4:
+            raise RuntimeError("pilot GPU memory monitor expected exactly four GPUs")
+        for i, (_, used) in enumerate(pairs):
+            ledger["peak_used_gib"][i] = max(used / 1024, ledger["peak_used_gib"][i])
+        return [free / 1024 for free, _ in pairs]
+
+    def event(item):
+        with lock:
+            if "rid" in item:
+                prompt = prompts[item["rid"]]
+                if item["kind"] == "started" and prompt["status"] != "unstarted":
+                    raise ValueError(f"duplicate pilot admission for {item['rid']}")
+                prompt["status"] = item["kind"]
+                if item["kind"] == "complete" and not item["saved_positions"]:
+                    prompt["status"] = "zero_decode"
+            else:
+                ledger["progress"].append(item)
+                print(json.dumps(item), flush=True)
+            write_json(path, ledger)
+            commit()
+
+    return SimpleNamespace(admission_deadline=admission_deadline, event=event, free_gib=free_gib)
+
+
+def finalize_pilot_ledger(path, saved):
+    ledger = read_json(path)
+    for rid, prompt in ledger["prompts"].items():
+        if rid in saved:
+            prompt["status"] = "zero_decode" if saved[rid].get("zero_decode") else "complete"
+        elif prompt["status"] == "started":
+            prompt["status"] = "interrupted"
+    write_json(path, ledger)
+
+
+def pilot_worker_seconds(rates):
+    gpu, cpu, memory = (Decimal(rates[k]) for k in (
+        "gpu_hour_cost_h200", "cpu_hour_cost", "mem_gib_hour_cost",
+    ))
+    if any(not rate.is_finite() or rate <= 0 for rate in (gpu, cpu, memory)):
+        raise ValueError("live H200, CPU and memory rates must be finite and positive")
+    hourly = 4 * gpu + CPU_CORES * cpu + Decimal(MEMORY_MIB) / 1024 * memory
+    seconds = min(PILOT_WALL, int((PILOT_CAP - PILOT_PREP - PILOT_MARGIN) * 3600 / hourly))
+    if seconds <= PILOT_DRAIN + 600:
+        raise ValueError("budget cannot cover startup and drain with the quoted resources")
+    return seconds, hourly
+
+
+def pilot_account(profile):
+    if os.environ.get("MODAL_PROFILE") != profile:
+        raise ValueError(f"set MODAL_PROFILE={profile} for every pilot operation")
+    if any(os.environ.get(name) for name in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_FORCE_BUILD")):
+        raise ValueError("direct token or force-build overrides are incompatible with the pilot")
+    def query(*args):
+        return json.loads(subprocess.check_output(["modal", *args, "--json"], timeout=30))
+    apps = query("app", "list")
+    if any(str(app.get("state", app.get("State", ""))).casefold() not in ("stopped", "disabled")
+           for app in apps):
+        raise ValueError("stop competing Modal apps on the pilot workspace before launching")
+    bill = query("billing", "summary")
+    return query("billing", "rates"), bill
+
+
+def existing_pilot_image(image_id):
+    # SDK Images cannot hydrate outside an app. This read-only lookup prevents
+    # app setup from starting an unbudgeted image build or looking up another profile.
+    from modal.client import _Client
+    from modal_proto import api_pb2
+
+    async def lookup():
+        client = await _Client.from_env()
+        return await client.stub.ImageFromId(api_pb2.ImageFromIdRequest(image_id=image_id))
+
+    if asyncio.run(lookup()).image_id != image_id:
+        raise ValueError("the requested prepared image was not resolved")
+
+
+def run_capped_worker(worker, args, identity, results, locks):
+    start_wall = time.time()
+    args.worker_deadline = start_wall + args.pilot_worker_seconds
+    args.admission_deadline = args.worker_deadline - PILOT_DRAIN
+    call = worker.spawn(args, identity, results, locks)
+    try:
+        print(json.dumps(dict(call_id=call.object_id, budget_deadline=args.worker_deadline)), flush=True)
+        return call.get(timeout=max(0, args.worker_deadline - time.time()))
+    except BaseException:
+        # The server-configured timeout also protects caller disconnects.
+        call.cancel(terminate_containers=True)
+        raise
+
+
 def submit(args, context):
     import modal
 
     image_identity = build_context(context, modal.__version__)
-    image = modal.Image.from_dockerfile(
-        context / "Dockerfile.capture", context_dir=context,
-        build_args={"MODAL_VERSION": modal.__version__},
-    )
+    if args.stage == "native-pilot":
+        args.pilot_worker_seconds, hourly = pilot_worker_seconds(pilot_account(args.profile)[0])
+        existing_pilot_image(args.cached_image_id)
+        print(json.dumps(dict(worker_max_seconds=args.pilot_worker_seconds, hourly=str(hourly),
+                              workspace=args.profile)), flush=True)
+        image = modal.Image.from_id(args.cached_image_id).add_local_dir(
+            context / "source", "/opt/remnant-capture", copy=False,
+        )
+    else:
+        image = modal.Image.from_dockerfile(
+            context / "Dockerfile.capture", context_dir=context,
+            build_args={"MODAL_VERSION": modal.__version__},
+        )
     app = modal.App(f"remnant-capture-{args.model}-{args.stage}", include_source=False)
     checkpoint = modal.Volume.from_name(model_profile(args.model, "v0.5.22").volume)
-    inputs = modal.Volume.from_name(INPUT_VOLUME, create_if_missing=args.stage == "prepare", version=2)
-    if args.stage == "prepare":
+    inputs = modal.Volume.from_name(INPUT_VOLUME, create_if_missing=args.stage in ("prepare", "native-pilot"), version=2)
+    if args.stage in ("prepare", "native-pilot"):
         stage_inputs(args, inputs)
     mounts = {str(MODELS): checkpoint.read_only(), str(INPUTS): inputs.read_only()}
     writable_inputs = inputs if args.stage == "prepare" and args.download_parquet else None
     prepare_mounts = {**mounts, str(INPUTS): inputs} if writable_inputs is not None else mounts
     cpu_prepare = app.function(
-        image=image, volumes=prepare_mounts, timeout=600, cpu=4, memory=8192, retries=0,
+        image=image, volumes=prepare_mounts, timeout=600, max_containers=1,
+        cpu=(4, 4) if args.stage == "native-pilot" else 4,
+        memory=(8192, 8192) if args.stage == "native-pilot" else 8192, retries=0,
     )(prepare_remote)
 
     if args.stage != "prepare":
@@ -1212,8 +1385,10 @@ def submit(args, context):
         locks = modal.Dict.from_name(RUN_LOCKS, create_if_missing=True).hydrate()
         gpu = app.function(
             image=image, volumes={**mounts, str(RESULTS): results}, gpu=gpu_type,
-            cpu=CPU_CORES, memory=MEMORY_MIB,
-            timeout=args.timeout_minutes * 60, max_containers=1, retries=0,
+            cpu=(CPU_CORES, CPU_CORES) if args.stage == "native-pilot" else CPU_CORES,
+            memory=(MEMORY_MIB, MEMORY_MIB) if args.stage == "native-pilot" else MEMORY_MIB,
+            timeout=args.pilot_worker_seconds if args.stage == "native-pilot" else args.timeout_minutes * 60,
+            max_containers=1, retries=0,
         )(gpu_worker)
         if args.stage == "audit":
             audit_cpu = app.function(
@@ -1240,7 +1415,10 @@ def submit(args, context):
             if getattr(args, "match_prefill_boundary", None) is not None:
                 identity["match_prefill_boundary"] = args.match_prefill_boundary
             check_cpu.remote(args, identity)
-            result = gpu.remote(args, identity, results, locks)
+            if args.stage == "native-pilot":
+                result = run_capped_worker(gpu, args, identity, results, locks)
+            else:
+                result = gpu.remote(args, identity, results, locks)
             if args.stage == "audit":
                 result["qualification"] = audit_cpu.remote(args, identity, results)
             result.update(volume=RESULT_VOLUME, path=str(run_root(args).relative_to(RESULTS)))

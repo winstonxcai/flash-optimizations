@@ -7,8 +7,9 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -23,6 +24,27 @@ class CaptureTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_native_pilot_rates_and_cancellation(self):
+        rates = dict(gpu_hour_cost_h200="4.54", cpu_hour_cost="0.04730", mem_gib_hour_cost="0.008")
+        seconds, hourly = capture.pilot_worker_seconds(rates)
+        self.assertEqual(seconds, 4500)
+        self.assertEqual(hourly, Decimal("21.3432"))
+        expensive = capture.pilot_worker_seconds(dict(rates, gpu_hour_cost_h200="5"))[0]
+        self.assertLess(expensive, seconds)
+        self.assertLessEqual(Decimal(expensive) * Decimal("23.1832") / 3600
+                             + capture.PILOT_MARGIN + capture.PILOT_PREP, 30)
+        worker = Mock()
+        worker.spawn.return_value.object_id = "fc-pilot"
+        worker.spawn.return_value.get.side_effect = TimeoutError
+        with patch.object(capture.time, "time", side_effect=[100, 120]):
+            args = SimpleNamespace(pilot_worker_seconds=seconds)
+            with self.assertRaises(TimeoutError):
+                capture.run_capped_worker(worker, args, {}, None, None)
+        self.assertEqual(args.worker_deadline, 4600)
+        self.assertEqual(args.admission_deadline, 4420)
+        worker.spawn.return_value.get.assert_called_once_with(timeout=4480)
+        worker.spawn.return_value.cancel.assert_called_once_with(terminate_containers=True)
 
     def test_screen_defaults_and_qualification(self):
         args = capture.parse_args(["screen", "--gpu", "h200", "--run-id", "h200",

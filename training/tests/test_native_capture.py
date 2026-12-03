@@ -4,10 +4,13 @@ Author: Winston Cai.
 """
 
 import importlib.util
+import json
+import time
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,7 +19,7 @@ import torch
 from training.data.capture_archive import Archive, combine, compare_bytes, decode, encode
 from training.data.capture_cohort import rank
 from training.data.capture_replay import glm_attention, glm_rows, validate, v4_audit_attention
-from training.data.run_capture import body, workload
+from training.data.run_capture import body, native_admission, workload, zero_decode
 
 
 class NativeCaptureTests(unittest.TestCase):
@@ -127,6 +130,73 @@ class NativeCaptureTests(unittest.TestCase):
         spec.loader.exec_module(module)
         module._ROOT = "unused"
         return module
+
+    def test_native_shared_pages_and_slot_reuse(self):
+        module = self.load_observer()
+        module._NATIVE = True
+        allocator = object()
+        pages = module.NativePages()
+        module._CAPTURE = SimpleNamespace(native_allocator=allocator, native_pages=pages)
+        raw = torch.arange(4 * 512).reshape(4, 512).float()
+        pages.store(2, raw, torch.tensor([0, 1]), [64, 65])
+        self.assertIsNone(module.prefix_limit(SimpleNamespace(rid="capture1-a"), 256))
+        for picks in ([65, 64, 65], [64]):
+            torch.testing.assert_close(pages.gather(2, picks), raw[[p - 64 for p in picks]])
+        with self.assertRaisesRegex(RuntimeError, "reused without"):
+            pages.store(2, raw, torch.tensor([2]), [64])
+        module.native_free_pages(object(), [torch.tensor([1])])
+        self.assertEqual(pages.page_count, 1)
+        module.native_free_pages(allocator, [torch.tensor([1])])
+        with self.assertRaisesRegex(RuntimeError, "lacks raw"):
+            pages.gather(2, [64])
+        pages.store(2, raw, torch.tensor([3]), [64])
+        torch.testing.assert_close(pages.gather(2, [64]), raw[[3]])
+        with self.assertRaisesRegex(RuntimeError, "lacks raw"):
+            pages.gather(2, [65])
+        module.native_clear_pages(allocator)
+        self.assertEqual(module._CAPTURE.native_pages.page_count, 0)
+
+    def test_native_zero_decode_and_archive_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rank in range(4):
+                (root / f"rank-{rank}.json").write_text(json.dumps(dict(
+                    rank=rank, status="no_decode_position", prefilled_tokens=83,
+                    cached_tokens=256, decode_tokens=0,
+                )))
+            counts = zero_decode(root, time.monotonic() + 1)
+            with Archive(root, "pilot", writable=True) as archive:
+                archive.publish("capture1-empty", {}, dict(zero_decode=True, **counts), verify=True)
+                self.assertEqual(archive.read("capture1-empty"), {})
+                self.assertTrue(archive.receipt("capture1-empty", {})["zero_decode"])
+
+    def test_pilot_audits_once_then_drains_partial_cohort(self):
+        def prompts(row, size):
+            return [dict(trajectory=row, group_turn_index=i, status="complete",
+                         cached_tokens=256 * bool(i), saved_positions=1) for i in range(size)]
+        audit = [prompts(0, 3), prompts(1, 2)]
+        rest = [prompts(row, 3) for row in range(2, 7)]
+        stop = Event()
+        events = []
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+
+            def capture(group):
+                seen.extend(group)
+                if len(seen) >= 13:
+                    stop.set()
+                return group
+
+            done, status = native_admission(
+                audit, rest, capture, scratch, stop, time.monotonic() + 1,
+                lambda: [20] * 4, events.append,
+            )
+            self.assertTrue((scratch / "audit-complete").exists())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(done), 13)
+        self.assertEqual(len({(p["trajectory"], p["group_turn_index"]) for p in done}), 13)
+        self.assertEqual(events[0]["ceiling"], 8)
 
     def test_trajectory_rebind_order_and_eviction(self):
         module = self.load_observer()

@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import heapq
 import json
+import random
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -200,15 +201,115 @@ def cohort(top: list[Prompt]) -> dict:
     }
 
 
+PILOT_IDS_SHA256 = "4884cc7460f865dca13c02d8996a25f4ddaf2c4d91d6749e5411ced1df572e48"
+PILOT_INDEX_SHA256 = "61ad3f052340f5040ab8307888fdd6154c03016c62d8be4262b0759087a72a9c"
+PILOT_AUDIT_ROWS = (63591, 22858)
+PILOT_RENDERED_TOKENS_SHA256 = "2b4c856e545e5e92d430363d87a0d82b9f60abd46cbf7c1390ba4094453f29c3"
+
+
+def native_pilot(top_path: Path, audit_path: Path) -> dict:
+    data = top_path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != PILOT_INDEX_SHA256:
+        raise ValueError("Native pilot requires the exact frozen top-100K index")
+    groups = defaultdict(list)
+    for line in data.splitlines():
+        prompt = Prompt(**json.loads(line))
+        groups[prompt.trajectory].append(prompt)
+    bins = [[] for _ in range(5)]
+    for key in sorted(groups):
+        bins[sum(len(groups[key]) > n for n in (1, 4, 12, 24))].append(key)
+    rng = random.Random(SEED)
+    for _ in range(27_561):
+        selected = [key for bucket, count in zip(bins, (2, 6, 15, 12, 5), strict=True)
+                    for key in rng.sample(bucket, count)]
+    audit = json.loads(audit_path.read_text())
+    if [record[0] for record in audit] != selected:
+        raise ValueError("offline tokenizer audit does not match the frozen draw")
+    splits = {name: {"main": [], "reserve": []}
+              for name in ("train", "development", "held_out")}
+    for key, row, first_turn, rows in audit:
+        prompts = sorted(groups[key], key=lambda p: p.turn)
+        previous = 0
+        entries = []
+        for offset, (prompt, (tokens, prefix, digest)) in enumerate(zip(prompts, rows, strict=True)):
+            if (prompt.row != row or prompt.turn != first_turn + offset or prefix != previous
+                    or len(digest) != 64 or not isinstance(tokens, int) or tokens <= prefix):
+                raise ValueError(f"invalid offline token audit for row {row} turn {prompt.turn}")
+            entries.append(dict(**prompt._asdict(), split=repo_split(prompt.repo), rendered_prompt_tokens=tokens,
+                                shared_prefix_tokens=prefix, input_token_sha256=digest,
+                                group_turn_index=offset, group_size=len(prompts)))
+            previous = tokens
+        splits[repo_split(prompts[0].repo)]["main"].append(entries)
+    result = dict(schema=1, native_pilot=True, dataset_revision=DATASET_REVISION,
+                  dataset_sha256=DATASET_SHA256, seed=SEED, trajectory_ids=selected, splits=splits)
+    check_native_pilot(result)
+    return result
+
+
+def check_native_pilot(manifest):
+    import re
+
+    if not manifest.get("native_pilot") or manifest["dataset_sha256"] != DATASET_SHA256:
+        raise ValueError("expected the frozen Native pilot cohort and corpus")
+    groups = [g for split in manifest["splits"].values() for g in split["main"]]
+    by_id = {g[0]["trajectory"]: g for g in groups}
+    selected = manifest["trajectory_ids"]
+    if (len(groups) != 40 or len({g[0]["issue"] for g in groups}) != 40
+            or len({g[0]["repo"] for g in groups}) != 38 or set(by_id) != set(selected)
+            or hashlib.sha256("\n".join(selected).encode()).hexdigest() != PILOT_IDS_SHA256):
+        raise ValueError("expected 40 specific Native pilot trajectories")
+    for role, count in (("train", 416), ("development", 45), ("held_out", 39)):
+        entries = manifest["splits"][role]
+        if (entries["reserve"] or sum(map(len, entries["main"])) != count
+                or any(repo_split(p["repo"]) != role or p["split"] != role
+                       for g in entries["main"] for p in g)):
+            raise ValueError(f"incorrect pilot split for {role}")
+    audit = [next(g for g in groups if g[0]["row"] == row) for row in PILOT_AUDIT_ROWS]
+    lengths = []
+    token_records = []
+    prefill = 0
+    for key in selected:
+        group = by_id[key]
+        previous = 0
+        for index, item in enumerate(group):
+            length = item["rendered_prompt_tokens"]
+            if (item["trajectory"] != key or item["group_turn_index"] != index
+                    or item["group_size"] != len(group) or item["shared_prefix_tokens"] != previous
+                    or item["turn"] != group[0]["turn"] + index or item["row"] != group[0]["row"]
+                    or not re.fullmatch("[0-9a-f]{64}", item["input_token_sha256"])):
+                raise ValueError(f"invalid prompt/turn identity in trajectory {key}")
+            lengths.append(length)
+            token_records.append(
+                f'{item["row"]},{item["turn"]},{length},{previous},{item["input_token_sha256"]}'
+            )
+            prefill += length - (previous // 256) * 256
+            previous = length
+    if (min(lengths), max(lengths), sum(lengths), prefill, sum(map(len, audit))) != (
+        71908, 124584, 42449566, 3514014, 5
+    ):
+        raise ValueError("frozen pilot prompt totals changed")
+    if hashlib.sha256("\n".join(token_records).encode()).hexdigest() != PILOT_RENDERED_TOKENS_SHA256:
+        raise ValueError("frozen V4 rendered token hashes changed")
+    return audit, [by_id[key] for key in selected if by_id[key] not in audit]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("index", "select"))
+    parser.add_argument("command", choices=("index", "select", "native-pilot"))
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--token-audit", type=Path)
     args = parser.parse_args()
     if args.command == "index":
         build_index(args.source, args.output, args.workers)
+        return
+    if args.command == "native-pilot":
+        if args.token_audit is None:
+            parser.error("native-pilot requires --token-audit")
+        with args.output.open("x") as stream:
+            json.dump(native_pilot(args.source, args.token_audit), stream, indent=2)
+            stream.write("\n")
         return
     source = args.source.read_bytes()
     top = [Prompt(**json.loads(line)) for line in source.splitlines()]

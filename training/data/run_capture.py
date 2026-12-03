@@ -6,10 +6,13 @@ Author: Winston Cai.
 from __future__ import annotations
 
 import argparse
+import array
 import hashlib
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
+import sys
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -18,7 +21,7 @@ import requests
 import torch
 
 from .capture_archive import Archive, combine
-from .capture_cohort import DATASET_REVISION, DATASET_SHA256
+from .capture_cohort import DATASET_REVISION, DATASET_SHA256, check_native_pilot
 from .capture_replay import validate, v4_reference
 
 
@@ -220,7 +223,98 @@ def time_left(limit, deadline):
     return remaining
 
 
-def run(args, *, publish=None, deadline=None, groups=None):
+def zero_decode(directory, deadline):
+    files = [directory / f"rank-{rank}.json" for rank in range(4)]
+    while not all(path.is_file() for path in files):
+        if list(directory.glob("rank-*.pt")):
+            raise ValueError("zero-decode reply has a rank snapshot")
+        time.sleep(min(.05, time_left(.05, deadline)))
+    counts = []
+    for rank, path in enumerate(files):
+        row = json.loads(path.read_text())
+        if (row.pop("status") != "no_decode_position" or row.pop("rank") != rank
+                or row.get("decode_tokens") != 0):
+            raise ValueError("invalid zero-decode rank receipt")
+        counts.append(row)
+    if any(row != counts[0] for row in counts):
+        raise ValueError("zero-decode rank receipt counts disagree")
+    return counts[0]
+
+
+def native_admission(audit, rest, capture, scratch, stop, admission_deadline, free_gib, checkpoint):
+    """Replay all prompts at most once, with admission bounded through drain."""
+    done = []
+    started = time.monotonic()
+    free_gib()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for items in pool.map(capture, audit):
+            done.extend(items)
+        if (len(done) != 5 or any(item["status"] != "complete" for item in done)
+                or not any(r["saved_positions"] and r["cached_tokens"] and r["group_turn_index"]
+                           for r in done)):
+            stop.set()
+            return done, "audit_failed"
+        (scratch / "audit-complete").touch(exist_ok=False)
+        ramp = [g for g in rest if len(g) >= 2][:4]
+        if len(ramp) != 4:
+            raise ValueError("pilot ramp requires four multi-turn trajectories")
+        before = free_gib()
+        ramp_records = [item for items in pool.map(capture, [g[:2] for g in ramp])
+                        for item in items]
+        done.extend(ramp_records)
+        after = free_gib()
+        # Host shadows do not consume HBM. Allow for twice the observed loss
+        # during the C4 ramp and at least 2 GiB additional C8 workspace.
+        projected = min(after) - max(2, 2 * max(0, min(before) - min(after)))
+        warm = len(ramp_records) == 8 and all(
+            r["status"] == "complete" and (r["group_turn_index"] == 0 or r["cached_tokens"] > 0)
+            for r in ramp_records
+        )
+        limit = 8 if warm and projected >= 8 and max(
+            (r.get("queue_s_max", 0) for r in ramp_records), default=0) <= 1 else 4
+        checkpoint(dict(kind="admission", ceiling=limit, projected_free_gib=projected))
+        continued = deque(deque(g[2:]) for g in ramp if len(g) > 2)
+        pending = deque(deque(g) for g in rest if g not in ramp)
+        active = {}
+        next_report = 50
+        while active or (not stop.is_set() and (continued or pending)
+                         and time.monotonic() < admission_deadline):
+            while (len(active) < limit and not stop.is_set() and (continued or pending)
+                   and time.monotonic() < admission_deadline):
+                group = (continued or pending).popleft()
+                active[pool.submit(capture, [group.popleft()])] = group
+            if not active:
+                break
+            completed, _ = wait(active, timeout=3, return_when=FIRST_COMPLETED)
+            for future in completed:
+                remaining = active.pop(future)
+                results = future.result()
+                done.extend(results)
+                if remaining and results and results[-1]["status"] == "complete":
+                    continued.appendleft(remaining)
+            free = free_gib()
+            if limit == 8 and (
+                min(free) < 8
+                or any(r.get("queue_s_max", 0) > 1 for r in done[-8:])
+            ):
+                limit = 4
+                checkpoint(dict(kind="admission", ceiling=limit, reason="headroom or writer backlog"))
+            if len(done) >= next_report:
+                completed_count = sum(r["status"] == "complete" for r in done)
+                now = time.monotonic()
+                completion_rate = completed_count / max(1, now - started)
+                checkpoint(dict(kind="forecast", completed=completed_count,
+                                forecast_prompts=min(500, int(completed_count + completion_rate *
+                                                              max(0, admission_deadline - now))),
+                                attempts=len(done), pending_requests=len(active),
+                                uncached=sum(r.get("prefilled_tokens", 0) for r in done),
+                                generated=sum(r.get("usage", {}).get("completion_tokens", 0) for r in done),
+                                queued=sum(map(len, continued)) + sum(map(len, pending))))
+                next_report += 50 if next_report == 50 else 500
+    return done, "failed" if stop.is_set() else "deadline" if len(done) < 500 else "complete"
+
+
+def run(args, *, publish=None, deadline=None, groups=None, pilot=None):
     manifest_bytes = args.cohort.read_bytes()
     manifest = json.loads(manifest_bytes)
     if manifest["dataset_revision"] != DATASET_REVISION:
@@ -228,14 +322,18 @@ def run(args, *, publish=None, deadline=None, groups=None):
     with args.parquet.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != DATASET_SHA256:
             raise ValueError("wrong Parquet data")
-    if groups is None:
+    audit_groups = None
+    if pilot is not None:
+        audit_groups, rest = check_native_pilot(manifest)
+        groups = audit_groups + rest
+    elif groups is None:
         groups = workload(manifest, args.stage)
     source = histories(args.parquet, groups)
     boot = json.loads((args.scratch / "boot.json").read_text())
     if (boot["model_revision"] != args.model_revision
             or boot["pins"]["sglang"] != args.server_source
             or boot["family"] != args.family
-            or (args.concurrency > boot["concurrency"] if args.stage in ("screen", "interaction")
+            or (args.concurrency > boot["concurrency"] if args.stage in ("screen", "interaction", "native-pilot")
                 else args.concurrency != boot["concurrency"])
             or (bool(args.positions) and args.stage == "audit") != (boot["phase"] == "audit")):
         raise ValueError("client settings do not match the pinned server boot")
@@ -253,7 +351,7 @@ def run(args, *, publish=None, deadline=None, groups=None):
     ):
         raise ValueError("a truncated seed requires a multi-turn fixed replay with trajectory reuse")
     audit_rows = args.stage == "audit" or boot.get("all_ranks", False)
-    numerical_check = args.stage in ("audit", "prefix-check")
+    numerical_check = args.stage in ("audit", "prefix-check", "native-pilot")
     reference = v4_reference(args.reference) if args.family == "dsv4" and numerical_check else None
     args.archive.mkdir(parents=True, exist_ok=True)
     expected = {
@@ -269,7 +367,10 @@ def run(args, *, publish=None, deadline=None, groups=None):
     }
     if args.stage == "audit" and not args.positions:
         raise ValueError("audit must capture data")
-    flush(args.endpoint, deadline)
+    if pilot is None:
+        flush(args.endpoint, deadline)
+    elif boot["prefix_reuse"] != "native" or args.positions != 1 or not boot["all_ranks"]:
+        raise ValueError("pilot needs a single Native prefix boot starting in all-rank mode")
     torch.set_num_threads(1)
     rendered_lengths = (
         prefix_lengths(args.endpoint, groups, source, args.model, deadline)
@@ -295,12 +396,17 @@ def run(args, *, publish=None, deadline=None, groups=None):
         for index, prompt in enumerate(group):
             if publication_failed.is_set():
                 return output
+            if pilot is not None and time.monotonic() >= pilot.admission_deadline:
+                break
             if deadline is not None and time.monotonic() >= deadline:
                 output.append(dict(prompt, status="failed", error="capture job deadline reached"))
                 continue
             key = hashlib.sha256(f'{prompt["trajectory"]}:{prompt["turn"]}'.encode()).hexdigest()[:24]
             rid = f"capture{args.positions}-{key}" if args.positions else f"control-{key}"
             item = dict(prompt, rid=rid, group_size=len(group), group_turn_index=index)
+            if pilot is not None:
+                item.update(group_size=prompt["group_size"], group_turn_index=prompt["group_turn_index"])
+                pilot.event(dict(kind="started", rid=rid))
             if args.positions:
                 with Archive(args.archive, prompt["trajectory"], writable=True) as archive:
                     previous = archive.receipt(rid, expected)
@@ -325,6 +431,14 @@ def run(args, *, publish=None, deadline=None, groups=None):
                     marker = "more" if keep else "last"
                     request_id += f"-{salt}-{marker}" + ("-fixed" if fixed else "")
                     request.update(rid=request_id, cache_salt=salt)
+                pilot_audit = pilot is not None and not (args.scratch / "audit-complete").exists()
+                if pilot_audit:
+                    ids = array.array("I", rendered_tokens(args.endpoint, request, time_left(60, deadline)))
+                    if sys.byteorder != "little":
+                        ids.byteswap()
+                    if (len(ids) != prompt["rendered_prompt_tokens"]
+                            or hashlib.sha256(ids.tobytes()).hexdigest() != prompt["input_token_sha256"]):
+                        raise ValueError("live audit token IDs differ from the frozen V4 rendering")
                 seed = seed_prefix_tokens if index == 0 else None
                 if fixed:
                     item.update(fixed_reply(args.endpoint, request, fixed_token, deadline, seed_prefix_tokens=seed))
@@ -333,6 +447,8 @@ def run(args, *, publish=None, deadline=None, groups=None):
                 item["cached_tokens"] = (item["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
                 item["capture_request_id"] = request_id
                 tokens = rendered_lengths.get((prompt["trajectory"], prompt["turn"]))
+                if pilot is not None:
+                    tokens = prompt["shared_prefix_tokens"], prompt["rendered_prompt_tokens"]
                 if tokens is not None:
                     item["shared_prefix_tokens"], item["rendered_prompt_tokens"] = tokens
                     expected_prompt_tokens = tokens[1] if seed is None else seed
@@ -340,27 +456,35 @@ def run(args, *, publish=None, deadline=None, groups=None):
                         raise ValueError("rendered token audit disagrees with generation usage")
                 item.update(expected)
                 if args.positions:
-                    shards = collect(args.scratch / request_id, time_left(args.drain_timeout, deadline))
-                    slots = combine(shards, args.family, audit_rows)
-                    if paged:
-                        counts = shards[0]["prefix_counts"]
-                        if not counts or any(shard["prefix_counts"] != counts for shard in shards):
-                            raise ValueError("capture ranks disagree on actual reused and executed tokens")
-                        if counts["prefilled_tokens"] + counts["cached_tokens"] < item["usage"]["prompt_tokens"]:
-                            raise ValueError("capture token counts do not cover the prompt")
-                        if prefix_policy == "off" and counts["cached_tokens"]:
-                            raise ValueError("cold trajectory unexpectedly reused a prefix")
-                        item.update(counts)
-                    expected_positions = min(args.positions, item["usage"]["completion_tokens"] - 1)
-                    if not 1 <= len(slots) <= args.positions or len(slots) < expected_positions:
-                        raise ValueError("incomplete capture quota for a natural reply")
+                    directory = args.scratch / request_id
+                    emitted = item["usage"]["completion_tokens"]
+                    count = min(args.positions, max(0, emitted - 1))
+                    if pilot is not None and count == 0:
+                        item.update(zero_decode(directory, deadline), zero_decode=True)
+                        slots = {}
+                    else:
+                        shards = collect(directory, time_left(args.drain_timeout, deadline))
+                        slots = combine(shards, args.family, pilot_audit if pilot is not None else audit_rows)
+                        if paged or pilot is not None:
+                            counts = shards[0]["prefix_counts"]
+                            if not counts or any(shard["prefix_counts"] != counts for shard in shards):
+                                raise ValueError("capture ranks disagree on actual reused and executed tokens")
+                            if prefix_policy == "off" and counts["cached_tokens"]:
+                                raise ValueError("cold trajectory unexpectedly reused a prefix")
+                            item.update(counts)
+                        if not 1 <= len(slots) <= args.positions or len(slots) < count:
+                            raise ValueError("incomplete capture quota for a natural reply")
+                        item.update(
+                            copied_bytes=sum(p["copied_bytes"] for p in shards),
+                            queue_s_max=max(p["queue_seconds"] for p in shards),
+                            copy_s_max=max(p["copy_wall_seconds"] for p in shards),
+                            transient_bytes=sum(p.stat().st_size for p in directory.glob("rank-*.pt")),
+                        )
+                    if (paged or pilot is not None) and (
+                        item["prefilled_tokens"] + item["cached_tokens"] < item["usage"]["prompt_tokens"]
+                    ):
+                        raise ValueError("capture token counts do not cover the prompt")
                     item["saved_positions"] = len(slots)
-                    item.update(
-                        copied_bytes=sum(p["copied_bytes"] for p in shards),
-                        queue_s_max=max(p["queue_seconds"] for p in shards),
-                        copy_s_max=max(p["copy_wall_seconds"] for p in shards),
-                        transient_bytes=sum(p.stat().st_size for p in (args.scratch / request_id).glob("rank-*.pt")),
-                    )
                     if numerical_check:
                         item["replay_errors"] = [
                             validate(state, args.family, reference)
@@ -384,23 +508,35 @@ def run(args, *, publish=None, deadline=None, groups=None):
                     item["archive_growth_bytes"] = archive.path.stat().st_size - old_size
                     item["publication_seconds"] = time.monotonic() - publication_started
                     for rank in range(4):
-                        (args.scratch / request_id / f"rank-{rank}.pt").unlink()
+                        extension = "json" if item.get("zero_decode") else "pt"
+                        (directory / f"rank-{rank}.{extension}").unlink()
                     (args.scratch / request_id).rmdir()
                 item["status"] = "complete"
                 item["turn_wall_seconds"] = time.monotonic() - turn_started
-            except (ValueError, TimeoutError, requests.RequestException, RuntimeError) as error:
+            except (AssertionError, ValueError, TimeoutError, requests.RequestException, RuntimeError) as error:
                 item.update(status="failed", error=str(error)[:2000])
-                if paged or args.stage == "screen":
+                if pilot is not None and time.monotonic() >= pilot.admission_deadline:
+                    item["status"] = "interrupted"
+                elif paged or args.stage in ("screen", "native-pilot"):
                     publication_failed.set()
+            if pilot is not None:
+                pilot.event(dict(kind=item["status"], rid=rid, saved_positions=item.get("saved_positions", 0)))
             output.append(item)
         return output
 
-    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        records = [r for group in pool.map(group_capture, groups) for r in group]
+    if pilot is None:
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            records = [r for group in pool.map(group_capture, groups) for r in group]
+        pilot_status = None
+    else:
+        records, pilot_status = native_admission(
+            audit_groups, rest, group_capture, args.scratch, publication_failed,
+            pilot.admission_deadline, pilot.free_gib, pilot.event,
+        )
     elapsed = time.monotonic() - start
     device_measurements = []
     measurement_error = None
-    if measured_device:
+    if measured_device and pilot is None:
         try:
             flush(args.endpoint, deadline)
             for rank in range(4):
@@ -452,10 +588,15 @@ def run(args, *, publish=None, deadline=None, groups=None):
         },
 
     )
+    if pilot is not None:
+        summary.update(pilot_status=pilot_status, usable=sum(r["saved_positions"] > 0 for r in completed),
+                       zero_decode=sum(bool(r.get("zero_decode")) for r in completed))
     with args.summary.open("x") as stream:
         json.dump(summary, stream, indent=2, allow_nan=False)
         stream.write("\n")
     print(json.dumps({key: val for key, val in summary.items() if key != "requests"}), flush=True)
+    if pilot is not None:
+        return pilot_status in ("deadline", "complete")
     if len(completed) != summary["requested"] or measurement_error:
         return False
     return True

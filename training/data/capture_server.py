@@ -93,6 +93,9 @@ def prepare(args):
     raw_width = 512 * (4 if args.family == "dsv4" else 2)
     layers_per_rank = layer_count if args.audit or args.all_ranks else (layer_count + 3) // 4
     shadow = args.concurrency * shadow_rows * raw_width * layers_per_rank
+    if args.prefix_reuse == "native":
+        # The Native page shadow lives on the host. Decode candidates still use GPU memory.
+        shadow = args.concurrency * (1 << 27)
     if any(f["free_bytes"] - f["capacity_bytes"] * args.memory_fraction <
            shadow + (2 << 30) for f in devices):
         raise ValueError("lower the memory fraction or concurrency to reserve capture HBM")
@@ -145,7 +148,7 @@ def main():
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--gpu", choices=("h100", "h200"))
     parser.add_argument("--measure-capture", action="store_true")
-    parser.add_argument("--prefix-reuse", choices=("off", "trajectory"), default="off")
+    parser.add_argument("--prefix-reuse", choices=("off", "trajectory", "native"), default="off")
     parser.add_argument("--all-ranks", action="store_true",
                         help="capture row evidence from all four ranks during a trajectory probe")
     parser.add_argument("--port", type=int, default=30312)
@@ -180,6 +183,9 @@ def main():
         REMNANT_NATIVE_CAPTURE_MEASURE=str(int(args.measure_capture)),
         SGLANG_JIT_DEEPGEMM_PRECOMPILE="0",
     )
+    if args.prefix_reuse == "native":
+        # The readiness probe must not send unobserved model requests into the cache.
+        env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] = "0"
     command = [
         sys.executable, "-m", "sglang.launch_server", "--model-path", str(args.checkpoint.resolve()),
         "--served-model-name", args.family, "--host", "127.0.0.1", "--port", str(args.port),
@@ -197,7 +203,7 @@ def main():
                     "--dtype", "bfloat16", "--kv-cache-dtype", "fp8_e4m3",
                     "--dsa-decode-backend", "tilelang", "--dsa-prefill-backend", "tilelang",
                     "--reasoning-parser", "glm45", "--tool-call-parser", "glm47"]
-    if args.prefix_reuse == "trajectory":
+    if args.prefix_reuse in ("trajectory", "native"):
         command.remove("--disable-radix-cache")
         command.append("--enable-cache-report")
     if args.ordinary:
