@@ -35,7 +35,7 @@ Read the linked file before working in its area.
 
 | Area | Rule in one line | Details |
 |---|---|---|
-| Git and pins | Inspect parent and fork status first. Commit only this task's files or hunks, never a blanket add. Do not push unless asked. Do not develop on `main`. Never reset, discard or stash to synchronize. New branches use model-oriented names. | [git-and-sources.md](docs/agents/git-and-sources.md) |
+| Git and pins | Work on `main` in the primary parent checkout by default. Create a branch or linked worktree only when the user explicitly requests it. Inspect parent and fork status first, commit only this task's changes, and push only when asked. Never reset, discard or stash to synchronize. | [git-and-sources.md](docs/agents/git-and-sources.md) |
 | Source identity | Preflights must require each fork's HEAD to equal the parent pin and reject dirty fork files before any image build or GPU allocation. Never edit image inputs while a Modal build runs. | [git-and-sources.md](docs/agents/git-and-sources.md) |
 | GPU servers | Confirm the node (`10.72.1.171` or `.175`) before submitting or stopping jobs. Use GPUQ-assigned devices. The disk is shared between nodes. | [gpu-servers.md](docs/agents/gpu-servers.md) |
 | Numerics | v0.5.22 defaults to stock `baseline`; `--kv-cache-format remnant` selects packed storage. Match the producer's dtype and arithmetic. Target H100/SM90 only. | [numerical-and-validation.md](docs/agents/numerical-and-validation.md) |

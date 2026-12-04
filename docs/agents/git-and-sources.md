@@ -9,12 +9,11 @@
   stage only this task's hunks. Never use a blanket add/commit. If changes cannot
   be safely separated, ask before committing. Report the commit; do not push
   unless explicitly requested.
-- The established branches are parent `remnant`, SGLang `remnant/v0.5.18`, and
-  FlashMLA `remnant/flashmla-v0518`. This isolated integration uses parent
-  `codex/sglang-v0.5.22` with fork branches `remnant/v0.5.22` and
-  `remnant/flashmla-v0522`. Select the matching pair explicitly with
-  `REMNANT_INTEGRATION=v0.5.22`; unset it for v0.5.18. Do not develop on `main` or switch branches
-  over dirty work. `origin/...` names are remote references, not local branches.
+- Work on `main` in the primary parent checkout unless the user specifies another
+  branch. Create a branch or linked worktree only when the user explicitly requests
+  it. Stop before switching if the switch would overwrite local work.
+- Use the parent's pinned fork commits. Select the v0.5.22 pair with
+  `REMNANT_INTEGRATION=v0.5.22`. The default is v0.5.18.
 - Use the checked-out forks in `third_party/` as the default source for edits and
   builds. Do not substitute a GitHub commit, fetch a newer upstream version, or
   run the legacy runtime-patching/backup workflow without task authorization.
@@ -48,7 +47,7 @@
 
 ### Branch naming
 
-Use model-oriented names for new branches. `<model>` includes the model family
+Use model-oriented names for requested branches. `<model>` includes the model family
 and variant, for example `glm53-flash`.
 
 | Purpose | Pattern | Example |
