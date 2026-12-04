@@ -35,6 +35,11 @@ esac
 export REMNANT_INTEGRATION
 IMAGE=${IMAGE:-remnant:$REMNANT_INTEGRATION}  # Optional local image-tag override.
 
+# Host-side only. Container/direct runners use their caller's recorded preflight.
+check_sources () { python3 "$SCRIPT_DIR/../sources.py" "$HOST_REPO"; }
+# Image builds need only the source pair and image tag.
+if [ "${1:-}" = --image-only ]; then return 0; fi
+
 # The selected Dockerfile installs the reviewed fork at a stable container path.
 # Native and Packed serving import that installation, not a host checkout.
 REPO_CT=${REPO_CT:-/mnt/host_root$HOST_REPO}
@@ -80,9 +85,6 @@ to_ct () { echo "$REPO_CT${1#$HOST_REPO}"; }
 # Run a script on stdin, passing values as positional arguments. Use this for
 # container commands so paths and JSON values are not interpolated into bash -c.
 ct_script () { docker exec -i "$CONTAINER" bash -s -- "$@"; }
-
-# Host-side only. Container/direct runners use their caller's recorded preflight.
-check_sources () { python3 "$SCRIPT_DIR/../sources.py" "$HOST_REPO"; }
 
 # Reject a different profile or stale compiled fork pair before server startup.
 # Old v0.5.18 images predate labels; their existing verification stays intact.
