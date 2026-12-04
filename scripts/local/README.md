@@ -294,6 +294,11 @@ Host script changes need only a pull. To start an existing image:
 bash scripts/local/container.sh up
 ```
 
+To build or refresh just the v0.5.22 image on a Linux CPU builder with the pinned
+forks, run `REMNANT_INTEGRATION=v0.5.22 bash scripts/local/container.sh build`.
+When GPUs are available, use the same version setting with `up` for a new
+container or `recreate` to replace an existing container with the rebuilt image.
+
 Local container, serving and benchmark entry points reject dirty or pin-mismatched
 forks (including nested submodules) before external work. Stop commands still
 work. For a manual Docker build, run `python3 scripts/sources.py .` first. These

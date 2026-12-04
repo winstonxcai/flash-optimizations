@@ -117,7 +117,7 @@ class SourcePreflightTests(unittest.TestCase):
                 if version == "v0.5.22":
                     self.assertIn("cuda-python==13.0.3 cuda-bindings==13.0.3", recipe)
 
-    def test_version_profiles_select_only_their_own_pins(self):
+    def initialize_v0522_profile(self):
         profile = integration_profile("v0.5.22")
         forks = {}
         for name in ("sglang", "flashmla"):
@@ -129,6 +129,10 @@ class SourcePreflightTests(unittest.TestCase):
         self.initialize(nested)
         self.pin(forks["flashmla"], nested)
         self.pin(self.repo, forks["flashmla"])
+        return forks
+
+    def test_version_profiles_select_only_their_own_pins(self):
+        forks = self.initialize_v0522_profile()
         (self.forks["sglang"] / "source.txt").write_text("unrelated old experiment")
         records = check_sources(self.repo, integration="v0.5.22")
         self.assertEqual(records["sglang"]["path"], str(forks["sglang"].resolve()))
@@ -136,9 +140,39 @@ class SourcePreflightTests(unittest.TestCase):
         self.assertIn("flashmla/csrc/cutlass", records)
         with self.assertRaisesRegex(RuntimeError, "sglang is dirty"):
             check_sources(self.repo, integration="v0.5.18")
-        (nested / "source.txt").write_text("unapproved dependency")
+        (forks["flashmla"] / "csrc/cutlass/source.txt").write_text("unapproved dependency")
         with self.assertRaisesRegex(RuntimeError, "flashmla/csrc/cutlass is dirty"):
             check_sources(self.repo, integration="v0.5.22")
+
+    def test_image_only_build(self):
+        self.initialize_v0522_profile()
+        calls = self.repo / "docker-args"
+        docker = self.repo / "docker"
+        docker.write_text(
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            "with open(os.environ['DOCKER_CALLS'], 'a') as log:\n"
+            "    print(json.dumps(sys.argv[1:]), file=log)\n"
+            "sys.exit(int(os.environ['DOCKER_STATUS']))\n"
+        )
+        docker.chmod(0o755)
+        image = "local/cpu-build:fixture"
+        env = dict(os.environ, HOST_REPO=str(self.repo), REMNANT_INTEGRATION="v0.5.22",
+                   IMAGE=image, PATH=str(self.repo) + os.pathsep + os.environ["PATH"],
+                   DOCKER_CALLS=str(calls), MODEL_FAMILY="glm53", CUDA_VISIBLE_DEVICES="-1")
+        for status in (0, 37):
+            with self.subTest(status=status):
+                calls.write_text("")
+                result = subprocess.run(
+                    ["bash", str(kernels.REPO_ROOT / "scripts/local/container.sh"), "build"],
+                    env={**env, "DOCKER_STATUS": str(status)}, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                args, = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual(args[0], "build")
+                self.assertEqual(args[args.index("-t") + 1], image)
+                self.assertEqual(args[args.index("-f") + 1], str(self.repo / "Dockerfile.v0.5.22"))
+                self.assertNotIn("--gpus", args)
+                self.assertEqual(f"Built image {image}" in result.stdout, status == 0)
 
     def test_rejects_unknown_profile_and_mixed_flashmla_override(self):
         with self.assertRaises(ValueError):
@@ -233,7 +267,7 @@ class SourcePreflightTests(unittest.TestCase):
             "LOG_HOST": str(self.repo / "logs"), "PATH": str(tools) + os.pathsep + os.environ["PATH"],
         }
         for script, args in (
-            ("container.sh", ["rebuild"]), ("serve.sh", ["native"]),
+            ("container.sh", ["build"]), ("container.sh", ["rebuild"]), ("serve.sh", ["native"]),
             ("bench-serving.sh", ["fixture"]), ("bench-lswb.sh", ["fixture"]),
             ("bench-agentic.sh", ["sangfor", "fixture"]), ("bench-lb2.sh", ["fixture"]),
         ):

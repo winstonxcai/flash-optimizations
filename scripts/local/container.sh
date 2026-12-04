@@ -4,6 +4,7 @@
 # Author: Winston Cai.
 #
 #   container.sh              ensure image + container exist, then prep
+#   container.sh build        build the image on CPU and print its tag
 #   container.sh prep         prep only (container must already exist)
 #   container.sh rebuild      rebuild the image and recreate the container
 #   container.sh recreate     docker rm -f the container, recreate, prep
@@ -18,12 +19,15 @@
 # =====================================================================
 set -u
 DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-. "$DIR/env.sh"
-
 ACTION=${1:-up}
+if [ "$ACTION" = build ]; then
+  . "$DIR/env.sh" --image-only
+else
+  . "$DIR/env.sh"
+fi
 DOCKERFILE="$HOST_REPO/$REMNANT_DOCKERFILE"
 
-die () { echo "FATAL: $*" >&2; exit 1; }
+die () { echo "FATAL: $1" >&2; exit "${2:-1}"; }
 
 has_image () { docker image inspect "$IMAGE" >/dev/null 2>&1; }
 has_container () { docker container inspect "$CONTAINER" >/dev/null 2>&1; }
@@ -49,7 +53,7 @@ build_image () {
     --build-arg "REMNANT_FLASHMLA_SOURCE=$FLASHMLA_SOURCE_RELATIVE" \
     --build-arg "REMNANT_SGLANG_SHA=$(git -C "$HOST_REPO/$SGLANG_SOURCE_RELATIVE" rev-parse HEAD)" \
     --build-arg "REMNANT_FLASHMLA_SHA=$(git -C "$HOST_REPO/$FLASHMLA_SOURCE_RELATIVE" rev-parse HEAD)" \
-    "$HOST_REPO" || die "docker build failed"
+    "$HOST_REPO" || die "docker build failed" "$?"
 }
 
 create_container () {
@@ -91,6 +95,11 @@ BASH
 # ------------------------------ dispatch ------------------------------
 check_sources || exit 1
 case "$ACTION" in
+  build)
+    build_image
+    echo "Built image $IMAGE"
+    exit 0
+    ;;
   prep) prep ;;
   recreate)
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -114,6 +123,6 @@ case "$ACTION" in
     fi
     prep
     ;;
-  *) echo "usage: $0 [prep|recreate|up|rebuild]" >&2; exit 2 ;;
+  *) echo "usage: $0 [build|up|prep|rebuild|recreate]" >&2; exit 2 ;;
 esac
 echo "== production image ready. serve with:  bash scripts/local/serve.sh $CACHE_FORMAT"
